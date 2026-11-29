@@ -2591,6 +2591,55 @@ await testAsync('upstream discover failure keeps old models and marks stale', as
   await rmDir(dir)
 })
 
+// ── 聚合目录名字带渠道：宿主选择器里能分清模型来自哪个渠道 ────────────────────
+await testAsync('aggregate catalog names carry channel so the selector is distinguishable', async () => {
+  const { createStores } = await import('../src/store.js')
+  const { createHubRuntime } = await import('../src/hub.js')
+  const dir = tmpDir('ch-channel-')
+  const stores = createStores(dir)
+  // 两个自填上游 + 一条降级链：旧实现把三者压平成一个只有模型名的列表
+  stores.accounts.update(data => ({
+    ...data,
+    upstreams: [
+      { id: 'ds', name: 'DeepSeek', enabled: true, kind: 'openai-chat', baseURL: 'http://x/v1', apiKey: 'k',
+        models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] },
+      { id: 'oa', name: 'OpenAI', enabled: true, kind: 'openai-chat', baseURL: 'http://y/v1', apiKey: 'k',
+        models: [{ id: 'gpt-4o', name: 'GPT-4o' }] },
+    ],
+  }))
+  stores.routes.update(data => ({ ...data, combos: [{ name: 'fast', strategy: 'fallback', chain: ['up/ds/deepseek-chat', 'up/oa/gpt-4o'] }] }))
+  const hub = createHubRuntime({
+    stores, workbuddy: { listModels: async () => [], status: () => ({}) },
+    upstreams: {
+      listModels: async () => [
+        { id: 'up/ds/deepseek-chat', source: 'upstream', upstreamId: 'ds', upstreamName: 'DeepSeek', name: 'DeepSeek Chat' },
+        { id: 'up/oa/gpt-4o', source: 'upstream', upstreamId: 'oa', upstreamName: 'OpenAI', name: 'GPT-4o' },
+      ],
+      status: () => ({ upstreams: 2, models: 2 }),
+    },
+    logger: console, warn: () => {}, settings: () => stores.settings.load(),
+  })
+  const rows = await hub.adapter.listModels('credit-hub')
+  assert.equal(rows.length, 3, '两个上游 + 一条链')
+  const byId = Object.fromEntries(rows.map(row => [row.id, row]))
+  // 选择器只渲染 name：必须能从名字看出渠道
+  assert.equal(byId['up/ds/deepseek-chat'].name, 'DeepSeek · DeepSeek Chat', '上游模型名必须带渠道')
+  assert.equal(byId['up/oa/gpt-4o'].name, 'OpenAI · GPT-4o', '不同渠道的模型必须可区分')
+  assert.equal(byId['combo/fast'].name, '降级链 · fast', '降级链也要有渠道前缀')
+  // id 不变：网关/降级链解析不受影响
+  assert.ok(byId['up/ds/deepseek-chat'].id.startsWith('up/'))
+  assert.ok(byId['combo/fast'].id.startsWith('combo/'))
+  // 渠道相邻：宿主选择器按返回顺序渲染，同渠道的模型必须排在一起
+  const channels = rows.map(row => row.name.split(' · ')[0])
+  const expected = [...channels].sort((a, b) => a.localeCompare(b, 'en'))
+  assert.deepEqual(channels, expected, `渠道必须按名字排序（实际：${channels.join(', ')}）`)
+  // resolveModel 仍按完整目录解析（不受名字改动影响）
+  const resolved = await hub.adapter.resolveModel('credit-hub', 'up/ds/deepseek-chat')
+  assert.equal(resolved.id, 'up/ds/deepseek-chat')
+  stores.dispose()
+  await rmDir(dir)
+})
+
 await testAsync('hub sourceStatus reports per-source ok/count/error', async () => {
   const { createStores } = await import('../src/store.js')
   const { createHubRuntime } = await import('../src/hub.js')

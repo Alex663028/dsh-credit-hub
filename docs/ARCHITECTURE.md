@@ -118,6 +118,7 @@ runCombo（降级链核心）
   `runScoped` 带 signal+超时并取消工作、`createTaskRegistry` 登记在飞任务
   （`/metrics` 可见当前并发，dispose 统一取消）。
 - **诊断只落结构指纹**：11128 诊断文件只含键名/类型/长度（深度封顶，敏感键名打码），除白名单枚举外不写任何字符串内容——诊断价值在形状比对，不在正文。
+- **聚合目录名字带渠道**：宿主选择器只渲染 `name`（`description` 看不到）。积分汇通分组里混着十几个上游渠道，只给模型名根本分不清选哪个——`name` 直接带渠道前缀（`DeepSeek · DeepSeek Chat`），并按渠道排序（`localeCompare('en')`，避免中文渠道名被排到最前）。`id` 不变，网关/降级链/`resolveModel` 解析不受影响。
 - **运行时 vs 持久化状态是显式边界**：熔断器、令牌桶、鉴权失败计数、模型目录缓存、11128 负缓存、refresh 单飞队列、渠道包挂载标记、日志队列、千帆 token 缓存全部是**进程内**状态——重启即复位、**不跨实例共享**。持久化的只有 settings / secrets / accounts / routes / usage / gateway key / logs / pack state。这条边界登记在 `src/runtime-state.js`，由 `GET /api/credit-hub/diagnostics` 的 `runtimeState` 字段原样暴露，避免运维把进程内数字当成跨进程事实。
 - **多实例：能安全双开，但网关只有一份**。同一 `{DSH_HOME}` 起第二个实例时：
   - refresh 走 `src/cross-process-lock.js` 文件锁串行（先探测再写、owner token + 心跳、

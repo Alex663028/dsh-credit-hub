@@ -303,17 +303,38 @@ export function createHubRuntime({ stores, workbuddy, upstreams, packBridge, pac
       //   选择器里已有对应分组
       // 保留自填上游（up/*）与降级链（combo/*）——这两类在外部没有等价入口。
       // resolveModel 不受此过滤影响：网关、降级链、/api/models 仍按完整目录。
+      //
+      // **名字带渠道**：聚合分组里可能混着十几个上游渠道（DeepSeek / OpenAI /
+      // 商汤…），只给模型名的话用户根本分不清选哪个——选择器只渲染 name，
+      // description 看不到。这里把渠道名并进 name（「DeepSeek · chat-pro」），
+      // 同渠道的模型自然排在一起。
       return rows
         .filter(entry => entry.disabled !== true)
         .filter(entry => entry.source === 'upstream' || entry.source === 'combo')
-        .map(entry => ({
-          provider,
-          id: entry.id,
-          // 宿主校验 name 非空 → 用 id 兜底（否则整个分组记 INVALID_CATALOG）
-          name: typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : entry.id,
-          ...(typeof entry.description === 'string' && entry.description.length > 0 ? { description: entry.description } : {}),
-          inputModalities: entry.vision === true ? ['text', 'image'] : ['text'],
-        }))
+        // 按渠道排序：宿主选择器一般按返回顺序渲染，渠道相邻才看得见「分组」。
+        // 用 en locale 比较：中文渠道名（降级链）排在 ASCII 渠道名之后，
+        // 否则 localeCompare 默认排序会把 CJK 排到最前。
+        .sort((a, b) => {
+          const channelOf = entry => entry.source === 'combo'
+            ? '降级链'
+            : (typeof entry.upstreamName === 'string' && entry.upstreamName !== '' ? entry.upstreamName : '上游')
+          return String(channelOf(a)).localeCompare(String(channelOf(b)), 'en')
+            || String(a.id).localeCompare(String(b.id), 'en')
+        })
+        .map(entry => {
+          const channel = entry.source === 'combo'
+            ? '降级链'
+            : (typeof entry.upstreamName === 'string' && entry.upstreamName !== '' ? entry.upstreamName : '上游')
+          const label = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : entry.id
+          return {
+            provider,
+            id: entry.id,
+            // 宿主校验 name 非空 → 用 id 兜底（否则整个分组记 INVALID_CATALOG）
+            name: `${channel} · ${label}`,
+            ...(typeof entry.description === 'string' && entry.description.length > 0 ? { description: entry.description } : {}),
+            inputModalities: entry.vision === true ? ['text', 'image'] : ['text'],
+          }
+        })
     },
 
     async resolveModel(provider, model) {
