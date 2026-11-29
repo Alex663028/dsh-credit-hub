@@ -115,6 +115,28 @@ POST /v1/messages
   凭据文件实际以用户 profile 目录的 ACL 保护。如需系统级凭据托管，后续可接入宿主
   `dsh-credentials` 服务（已在 peerDependencies 声明，全部标记为 optional）
 
+## 开发与发布
+
+```powershell
+node test/run.mjs            # Host 单元/集成/网关 e2e
+node test/client-apply.mjs   # client.js 契约与幂等
+node test/render-smoke.mjs   # UI 渲染冒烟
+node test/release-check.mjs  # 发布产物完整性
+```
+
+发布用一条命令（**原子**：任何一步失败整体还原）：
+
+```powershell
+node tools/release.mjs 0.5.1            # 校验 + 跑全测试 + 提交（不推送）
+node tools/release.mjs 0.5.1 --push     # 上面全部 + push
+node tools/release.mjs 0.5.1 --dry-run  # 只校验，不动文件
+```
+
+它会检查版本号递增、`CHANGELOG.md` 有对应小节、工作区没有未提交的非发布文件、
+`market-index.json` 未占用该版本；然后基线跑一遍测试 → 写版本号 → 再跑一遍 →
+提交 `chore(release): vX.Y.Z` → 回填 `market-index.json` 并单独提交（钉前一次提交，
+避免自指 hash 无解）→ 终检 `release-check`。任一环节失败自动还原所有发布文件。
+
 ## 安装
 
 > **尚未发布到 npm**，请用下面的源码方式安装。

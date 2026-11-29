@@ -49,6 +49,19 @@
   - 背压可观测：`res.write() === false` 通过 `backpressure` 暴露。
   - 截断收尾帧有 64KB 预留额度，不会刚放开 cap 又被挡住。
 
+### 工具
+- **原子发布命令 `tools/release.mjs`**（`pnpm release <version>`）。旧流程手工五步
+  （bump → 写 CHANGELOG → 跑测试 → 手算 commit 写 market-index → push），漏任一步
+  都会导致「升级了但版本号不对」或 CI 红。现在一条命令完成，且任一环节失败**整体还原**：
+  - 先校验后写盘：版本号递增、CHANGELOG 有 `## [x.y.z]` 小节、工作区无未提交的
+    非发布文件、market-index 未占用该版本——全部通过才开始改文件。
+  - 基线测试 → 写版本号 → 再跑一遍测试 → 提交 → 回填 market-index → 终检 release-check。
+  - `--dry-run` 只校验；`--push` 额外推送。
+  - market-index 钉前一次提交（自指 hash 无解），与仓库既有 `chore(release): … 同步（钉 …）`
+    历史约定一致。
+- `tools/bisect-11128.mjs` 改为读**显式传入**的完整请求体文件（诊断落盘已不含正文），
+  并会列出已有结构指纹帮助比对维度。
+
 ### 测试
 - 新增 4 组「真实行为」回归：
   - 诊断落盘写入 canary 正文后断言文件里**不含**任何正文/提示词，且 `head` 截断字段已移除；

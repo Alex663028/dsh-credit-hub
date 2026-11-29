@@ -15,6 +15,7 @@
     "index.js",
     "client.js",
     "src",
+    "tools/release.mjs",
     "vendor/channel-pack/pack.js",
     "vendor/channel-pack/qoder-auth-wasm.wasm",
     "vendor/channel-pack/NOTICE.md",
@@ -66,7 +67,8 @@
     "test:host": "node test/run.mjs",
     "test:ui": "node test/render-smoke.mjs",
     "test:client": "node test/client-apply.mjs",
-    "test:release": "node test/release-check.mjs"
+    "test:release": "node test/release-check.mjs",
+    "release": "node tools/release.mjs"
   },
   "dsh": {
     "bundle": {
