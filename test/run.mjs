@@ -2094,15 +2094,20 @@ await testAsync('POSIX file modes: credential stores are 0600 after a real write
       workbuddy: [{ id: 'wb_perm', realm: 'cn', enabled: true, auth: { accessToken: 'at', refreshToken: 'rt', expiresAt: Date.now() + 3600_000 } }],
     }))
     stores.secrets.update(current => ({ ...current, adminKey: 'perm-test-admin-key' }))
+    // createStores 只在磁盘没有文件时用内存默认值，不会主动写盘——
+    // settings.json 必须靠一次真实 save 才会存在（旧版本行断言过 ENOENT）
+    stores.settings.update(current => ({ ...current, gatewayPort: 8330 }))
 
     const accountsFile = path.join(stores.dir, 'accounts.json')
     const secretsFile = path.join(stores.dir, 'secrets.json')
+    const settingsFile = path.join(stores.dir, 'settings.json')
     assert(fs.existsSync(accountsFile), 'accounts.json 必须已写入')
     assert(fs.existsSync(secretsFile), 'secrets.json 必须已写入')
+    assert(fs.existsSync(settingsFile), 'settings.json 必须已写入')
     assert.equal(fs.statSync(accountsFile).mode & 0o777, 0o600, 'accounts.json 必须 0600')
     assert.equal(fs.statSync(secretsFile).mode & 0o777, 0o600, 'secrets.json 必须 0600')
     // 非凭据文件保持可读（0644），否则用户无法直接查看/编辑
-    assert.equal(fs.statSync(path.join(stores.dir, 'settings.json')).mode & 0o777, 0o644, 'settings.json 应 0644')
+    assert.equal(fs.statSync(settingsFile).mode & 0o777, 0o644, 'settings.json 应 0644')
     // 目录：凭据目录至少不能被组/其他用户写
     const dirMode = fs.statSync(stores.dir).mode & 0o777
     assert.equal(dirMode & 0o022, 0, `数据目录不得对组/其他用户可写（实际 ${dirMode.toString(8)}）`)
