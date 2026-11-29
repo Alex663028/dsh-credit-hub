@@ -2291,7 +2291,7 @@ await testAsync('bisect tool resolves a payload from dir arg, env dir, or legacy
       try {
         return execFileSync(process.execPath, [at('tools/bisect-11128.mjs'), ...args], {
           cwd: rootOf(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-          env: { ...process.env, DSH_HOME: dir }, timeout: 15_000,
+          env: { ...process.env, DSH_HOME: dir }, timeout: 30_000,
         })
       } catch (error) {
         // 载荷解析成功但后续探测请求失败（网关没起）时，stdout 里仍有「载荷:」行
@@ -2307,7 +2307,7 @@ await testAsync('bisect tool resolves a payload from dir arg, env dir, or legacy
     // 2. 环境变量约定目录（不带参数）
     const out2 = execFileSync(process.execPath, [at('tools/bisect-11128.mjs')], {
       cwd: rootOf(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, DSH_HOME: dir, CREDIT_HUB_BISECT_PAYLOAD_DIR: dir }, timeout: 15_000,
+      env: { ...process.env, DSH_HOME: dir, CREDIT_HUB_BISECT_PAYLOAD_DIR: dir }, timeout: 30_000,
     })
     assert(out2.includes('aaa-newest.json'), `env 约定目录必须取到最新载荷（实际：${out2.split('\n')[0]}）`)
     // 3. 路径不存在 → 给出用法而不是 ENOENT 堆栈
@@ -2320,7 +2320,7 @@ await testAsync('bisect tool resolves a payload from dir arg, env dir, or legacy
       try {
         execFileSync(process.execPath, [at('tools/bisect-11128.mjs')], {
           cwd: rootOf(), encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'],
-          env: { ...process.env, DSH_HOME: emptyDir }, timeout: 15_000,
+          env: { ...process.env, DSH_HOME: emptyDir }, timeout: 30_000,
         })
       } catch (error) { guidance = String(error?.stderr ?? '') }
       assert(guidance.includes('payload.json') || guidance.includes('用法'), `无载荷时必须给用法指引（实际：${guidance.slice(0, 120)}）`)

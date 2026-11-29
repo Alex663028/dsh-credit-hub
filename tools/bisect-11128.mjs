@@ -105,12 +105,26 @@ if (!String(base.model ?? '').startsWith('wb/')) base.model = `wb/${realm}/${bas
 console.log(`载荷: ${file}`)
 console.log(`目录 id: ${base.model} | 消息数: ${base.messages?.length ?? 0} | tools: ${base.tools?.length ?? 0} | max_tokens: ${base.max_tokens} | thinking: ${JSON.stringify(base.thinking)}`)
 
+const PROBE_TIMEOUT_MS = 8000
 const send = async body => {
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${apiKey()}`, 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  })
+  // 探测请求必须有超时：网关没起/挂死时，无超时的 fetch 会让定位工具永久卡住
+  // （CI 上表现为 spawnSync ETIMEDOUT）。超时按「探测失败」处理，继续二分。
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
+  let response
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey()}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+  } catch (error) {
+    if (error?.name === 'AbortError') return { ok: false, code: 'TIMEOUT', head: `探测超时（${PROBE_TIMEOUT_MS}ms）——网关未响应` }
+    return { ok: false, code: 'NETWORK', head: String(error?.message ?? error).slice(0, 160) }
+  } finally {
+    clearTimeout(timer)
+  }
   const text = await response.text()
   if (response.ok && !/"error"\s*:/.test(text)) return { ok: true }
   const code = /"code"\s*:\s*(\d+)/.exec(text)?.[1] ?? String(response.status)

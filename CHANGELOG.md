@@ -7,6 +7,19 @@
 
 ---
 
+## [0.5.3] — 2026-11-29
+
+CI 修复（0.5.2 的 bisect 测试在 windows-latest 上 `spawnSync ETIMEDOUT`）。
+
+### 修复
+- `tools/bisect-11128.mjs` 的探测请求**加 8s 超时**（`AbortController`）。
+  旧版无超时：网关没起或挂死时 fetch 永久 pending，工具卡死——CI 上表现为
+  `spawnSync ETIMEDOUT`，本地表现为「跑 bisect 没反应」。超时按「探测失败」处理，
+  二分继续；网络错误（ECONNREFUSED 等）也归一成结构化结果而非抛栈。
+- 测试侧 spawn 超时 15s → 30s（探测本身现在最多 8s，留余量）。
+
+---
+
 ## [0.5.2] — 2026-11-29
 
 把上一轮标记为「后续工作」的两项做完：**多实例不再只是告警，而是真互斥**；
