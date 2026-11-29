@@ -173,12 +173,24 @@ export function createUpstreamRuntime({ stores, log }) {
   async function discover(id) {
     const entry = read().find(row => row.id === id)
     if (!entry) throw new UpstreamError('上游不存在', CODE.notFound)
-    const headers = entry.kind === 'anthropic-messages'
-      ? { 'x-api-key': entry.apiKey ?? '', 'anthropic-version': '2023-06-01' }
-      : entry.id === 'preset-qianfan'
-        ? { authorization: `Bearer ${await qianfanAccessToken(entry)}` }
-        : { authorization: `Bearer ${entry.apiKey ?? ''}` }
-    const body = await getJson(`${entry.baseURL}/models`, { headers })
+    let body
+    try {
+      const headers = entry.kind === 'anthropic-messages'
+        ? { 'x-api-key': entry.apiKey ?? '', 'anthropic-version': '2023-06-01' }
+        : entry.id === 'preset-qianfan'
+          ? { authorization: `Bearer ${await qianfanAccessToken(entry)}` }
+          : { authorization: `Bearer ${entry.apiKey ?? ''}` }
+      body = await getJson(`${entry.baseURL}/models`, { headers })
+    } catch (error) {
+      // 发现失败：**保留旧清单**并标记陈旧——模型不会凭空消失，用户也能看出
+      // 「这是缓存的上次结果」而不是「渠道整个没了」。旧版直接抛，上层只记错误，
+      // 旧清单虽然还在但没有任何标记。
+      entry.stale = true
+      entry.staleSince = Date.now()
+      entry.lastError = String(error?.message ?? error).slice(0, 200)
+      write(read())
+      throw error
+    }
     const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : []
     const previous = new Map((entry.models ?? []).map(model => [model.id, model]))
     const found = rows.map(row => {
@@ -196,6 +208,11 @@ export function createUpstreamRuntime({ stores, log }) {
     }).filter(Boolean)
     entry.models = found
     entry.lastError = undefined
+    // 发现成功：清除陈旧标记（上次失败沿用旧清单的标记）
+    if (entry.stale === true) {
+      entry.stale = false
+      entry.staleSince = undefined
+    }
     write(read())
     return found
   }
@@ -212,6 +229,8 @@ export function createUpstreamRuntime({ stores, log }) {
           upstreamName: entry.name,
           modelId: model.id,
           wire: entry.kind,
+          // 该上游的发现清单陈旧（上次 discover 失败，沿用旧清单）
+          stale: entry.stale === true,
           name: model.name || model.id,
           contextWindow: model.contextWindow ?? 128000,
           maxOutput: model.maxOutput ?? 16384,
@@ -334,7 +353,12 @@ export function createUpstreamRuntime({ stores, log }) {
     streamTurn,
     status() {
       const rows = read().filter(row => row.enabled !== false && typeof row.apiKey === 'string' && row.apiKey !== '')
-      return { upstreams: rows.length, models: rows.reduce((sum, row) => sum + (row.models?.length ?? 0), 0) }
+      return {
+        upstreams: rows.length,
+        models: rows.reduce((sum, row) => sum + (row.models?.length ?? 0), 0),
+        // 发现清单陈旧的来源数（上次 discover 失败、沿用旧清单）
+        stale: rows.filter(row => row.stale === true).length,
+      }
     },
   }
 }

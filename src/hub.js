@@ -15,6 +15,7 @@
 import { UpstreamError, CODE } from './http.js'
 import { now, sanitizeEfforts, finiteOr, mintId } from './util.js'
 import { createBreaker } from './breaker.js'
+import { createChannelHealth, mergeStaleCatalog } from './channel-health.js'
 
 export const ROUTE_MAIN = 'credit-hub'
 
@@ -130,6 +131,13 @@ export function createHubRuntime({ stores, workbuddy, upstreams, packBridge, pac
   // 都会并发进来；旧写法直接返回空清单，宿主把空结果缓存进选择器，45s 内不
   // 重算——表现为「对话框里根本没有积分汇通的模型」。
   let catalogInflight = null
+  // 最近一轮目录里「沿用上次清单」的陈旧条目数（来源失败但保留了旧模型）
+  let lastStaleCount = 0
+  // 各来源上次**成功**拿到的模型清单：来源本轮失败时用它顶上（打 stale 标记），
+  // 绝不因为一个渠道失败就让它从目录里整段消失。
+  const lastGoodBySource = new Map()
+  // 渠道健康画像（成功率/延迟/失败分类/恢复时间）
+  const channelHealth = createChannelHealth()
   // 目录计算期间的重入闸门：catalog() 会经 packBridge 枚举宿主 llm 注册表。
   // 一旦宿主把本 adapter 也挂到那些 provider 名上，就会形成
   // catalog → packBridge → llm.listModels → catalog 的自激递归；45s 缓存
@@ -152,34 +160,39 @@ export function createHubRuntime({ stores, workbuddy, upstreams, packBridge, pac
       const entries = []
       let degraded = 0
       const degrades = new Map()
-      try { entries.push(...await workbuddy.listModels()) } catch (error) {
-        degraded += 1
-        degrades.set('workbuddy', error?.message ?? String(error))
-        warn?.(`credit-hub: [来源 1/3 workbuddy] 模型清单失败，本轮跳过该来源（${error?.message ?? error}）`)
-      }
-      try { entries.push(...await upstreams.listModels()) } catch (error) {
-        degraded += 1
-        degrades.set('upstream', error?.message ?? String(error))
-        warn?.(`credit-hub: [来源 2/3 upstreams] 模型清单失败，本轮跳过该来源（${error?.message ?? error}）`)
-      }
-      if (packBridge) {
-        try { entries.push(...await packBridge.listModels()) } catch (error) {
+      // 逐来源收集：成功记健康画像；失败时用上次好清单顶上（stale）而不是抹掉
+      const collect = async (source, load) => {
+        const started = now()
+        try {
+          const rows = await load()
+          channelHealth.record(source, { ok: true, at: now(), latencyMs: now() - started })
+          lastGoodBySource.set(source, rows)
+          for (const [k, v] of degrades.entries()) if (k === source) degrades.delete(source)
+          return rows
+        } catch (error) {
           degraded += 1
-          degrades.set('pack', error?.message ?? String(error))
-          warn?.(`credit-hub: [来源 3/3 packBridge] 模型清单失败，本轮跳过该来源（${error?.message ?? error}）`)
-        }
-      } else if (packModels) {
-        try { entries.push(...await packModels()) } catch (error) {
-          degraded += 1
-          degrades.set('pack', error?.message ?? String(error))
-          warn?.(`credit-hub: [来源 3/3 packModels] 模型清单失败，本轮跳过该来源（${error?.message ?? error}）`)
+          degrades.set(source, error?.message ?? String(error))
+          channelHealth.record(source, {
+            ok: false, at: now(), error: error?.message ?? String(error),
+            category: error?.category ?? (error?.code === 'TIMEOUT' ? 'timeout' : 'unknown'),
+          })
+          warn?.(`credit-hub: [来源 ${source}] 模型清单失败${lastGoodBySource.has(source) ? '，沿用上次清单（标记陈旧）' : ''}（${error?.message ?? error}）`)
+          // 陈旧兜底：上次的清单顶上，逐条打 stale——模型不会凭空消失
+          const { rows } = mergeStaleCatalog(lastGoodBySource.get(source), [])
+          return rows
         }
       }
+      entries.push(...await collect('workbuddy', () => workbuddy.listModels()))
+      entries.push(...await collect('upstream', () => upstreams.listModels()))
+      if (packBridge) entries.push(...await collect('pack', () => packBridge.listModels()))
+      else if (packModels) entries.push(...await collect('pack', () => packModels()))
       // 目录来源状态（诊断闭环）：成功时清除该来源的降级记录
       for (const okSource of ['workbuddy', 'upstream', 'pack']) {
         if (!degrades.has(okSource)) sourceDegrades.delete(okSource)
       }
       for (const [k, v] of degrades.entries()) sourceDegrades.set(k, v)
+      // 陈旧条目计数：目录里有多少条是「沿用上次清单」的（诊断/前端标记用）
+      lastStaleCount = entries.filter(row => row.stale === true).length
       // 降级数变化时汇总一条：目录少了一半模型时不再只靠用户自己发现
       if (degraded !== lastDegraded) {
         lastDegraded = degraded
@@ -644,8 +657,12 @@ export function createHubRuntime({ stores, workbuddy, upstreams, packBridge, pac
         ttlMs: 45_000,
         stale: catalogCache === undefined || age === null || age >= 45_000,
         inflight: catalogInflight !== null,
+        // 沿用上次清单的陈旧条目数（来源失败但保留了旧模型）
+        staleCount: lastStaleCount,
       }
     },
+    /** 渠道健康画像（成功率/延迟/失败分类/恢复时间）——诊断导出与趋势用。 */
+    channelHealth: () => channelHealth.snapshot(),
     /** 熔断聚合计数（统一诊断快照用）。 */
     breakerSummary() {
       const rows = Object.values(breaker.snapshot())
@@ -661,23 +678,28 @@ export function createHubRuntime({ stores, workbuddy, upstreams, packBridge, pac
     },
     /** 目录来源状态（清单：诊断闭环）——总览页按来源显示异常而非笼统零模型。 */
     sourceStatus() {
+      const rows = catalogCache ?? []
+      const staleOf = source => rows.filter(row => row.source === source && row.stale === true).length
       const out = {}
       const degrade = sourceDegrades.get('workbuddy') ?? null
       out.workbuddy = {
         ok: degrade === null,
-        count: catalogCache?.filter(row => row.source === 'workbuddy').length ?? 0,
+        count: rows.filter(row => row.source === 'workbuddy').length,
+        stale: staleOf('workbuddy'),
         ...(degrade ? { error: String(degrade).slice(0, 200) } : {}),
       }
       const up = sourceDegrades.get('upstream') ?? null
       out.upstreams = {
         ok: up === null,
-        count: catalogCache?.filter(row => row.source === 'upstream').length ?? 0,
+        count: rows.filter(row => row.source === 'upstream').length,
+        stale: staleOf('upstream'),
         ...(up ? { error: String(up).slice(0, 200) } : {}),
       }
       const pk = sourceDegrades.get('pack') ?? null
       out.pack = {
         ok: pk === null,
-        count: catalogCache?.filter(row => row.source === 'pack').length ?? 0,
+        count: rows.filter(row => row.source === 'pack').length,
+        stale: staleOf('pack'),
         ...(pk ? { error: String(pk).slice(0, 200) } : {}),
       }
       return out

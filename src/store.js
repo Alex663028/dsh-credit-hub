@@ -113,43 +113,111 @@ export function createStores(home = dshHome()) {
     routes,
     secrets,
     gatewayDir,
-    /** 一次性数据格式迁移：schemaVersion + 清理旧版签到标记（布尔值 / 不带账号后缀）。 */
+    /**
+     * 数据格式迁移（状态机）：按版本号顺序执行未应用的迁移。
+     *
+     * 旧实现是一段硬编码逻辑：迁移写好就改不动、没有备份，失败会把用户数据
+     * 写坏且无法回退。现在：
+     *  - 迁移按版本声明、顺序执行，已应用的记进 `settings.migrations`；
+     *  - 执行前把 settings/accounts/routes 整体备份到 `backup/<stamp>/`；
+     *  - 每个迁移应用后立即落盘，中途崩溃不会把已应用的弄丢（下次只跑剩下的）；
+     *  - 任一迁移抛错即中止并带出错误，绝不把失败当成功；数据可从 backup/ 手工恢复。
+     */
     migrate() {
+      const migrations = [
+        {
+          version: 2,
+          name: 'schemaVersion-bump + legacy-checkinMarks',
+          up(current) {
+            let changed = false
+            if (!Number.isInteger(current.schemaVersion) || current.schemaVersion < 2) {
+              current.schemaVersion = 2
+              changed = true
+            }
+            const marks = current.checkinMarks
+            if (marks && typeof marks === 'object') {
+              for (const [key, value] of Object.entries(marks)) {
+                // 旧格式：全局日期键（无 :账号后缀）或布尔值，无法代表某账号已签到
+                if (!key.includes(':') || typeof value === 'boolean') {
+                  delete marks[key]
+                  changed = true
+                }
+              }
+            }
+            return changed ? current : undefined
+          },
+        },
+        {
+          version: 3,
+          name: 'adminKey-out-of-settings-into-secrets',
+          up(current) {
+            // 管理密钥搬家：旧版存在 settings.json（0644、且会被 /settings 回显），
+            // 迁到 secrets.json（0600）。先写新库再删旧键，中途崩溃也不会丢凭据。
+            const legacyAdminKey = current.adminKey
+            if (typeof legacyAdminKey === 'string' && legacyAdminKey !== '') {
+              const vault = secrets.load()
+              if (!vault.adminKey) {
+                vault.adminKey = legacyAdminKey
+                secrets.save()
+              }
+              delete current.adminKey
+              return current
+            }
+            if ('adminKey' in current) {
+              delete current.adminKey
+              return current
+            }
+            return undefined
+          },
+        },
+      ]
       const current = settings.load()
+      const applied = Array.isArray(current.migrations) ? current.migrations : []
+      // 旧版安装没有 migrations 数组，只有 schemaVersion：把它当作「该版本已由
+      // legacy 路径应用过」的下界，避免升级后重跑一遍无害但会改变 changed 语义的迁移。
+      const appliedVersions = new Set(applied.map(row => Number(row?.version)))
+      const floor = Number.isInteger(current.schemaVersion) ? current.schemaVersion : 1
+      if (applied.length === 0) appliedVersions.add(floor)
+      const pending = migrations.filter(row => !appliedVersions.has(row.version)).sort((a, b) => a.version - b.version)
+      if (pending.length === 0) return { changed: false, applied, schemaVersion: current.schemaVersion ?? 1 }
+
+      // 备份：迁移写坏任何一个文件都能从 backup/ 恢复
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      const backupDir = path.join(dir, 'backup', stamp)
+      try {
+        fs.mkdirSync(backupDir, { recursive: true })
+        for (const file of ['settings.json', 'accounts.json', 'routes.json']) {
+          try { fs.copyFileSync(path.join(dir, file), path.join(backupDir, file)) } catch {}
+        }
+      } catch {}
+
+      const nextApplied = [...applied]
+      let next = current
       let changed = false
-      if (!Number.isInteger(current.schemaVersion) || current.schemaVersion < 2) {
-        current.schemaVersion = 2
-        changed = true
-      }
-      const marks = current.checkinMarks
-      if (marks && typeof marks === 'object') {
-        for (const [key, value] of Object.entries(marks)) {
-          // 旧格式：全局日期键（无 :账号后缀）或布尔值，无法代表某账号已签到
-          if (!key.includes(':') || typeof value === 'boolean') {
-            delete marks[key]
+      let appliedAny = false
+      for (const migration of pending) {
+        try {
+          const result = migration.up(next)
+          appliedAny = true
+          if (result !== undefined) {
+            next = result
             changed = true
+          }
+          nextApplied.push({ version: migration.version, name: migration.name, at: new Date().toISOString() })
+          // 每应用一个就落盘：中途崩溃也不会把已应用的迁移弄丢
+          settings.update(() => ({ ...next, migrations: nextApplied }))
+        } catch (error) {
+          return {
+            changed,
+            applied: nextApplied,
+            schemaVersion: next.schemaVersion ?? 1,
+            failed: { version: migration.version, name: migration.name, error: String(error?.message ?? error) },
+            backupDir,
           }
         }
       }
       if (changed) settings.save()
-      // 管理密钥搬家：旧版存在 settings.json（0644、且会被 /settings 回显），
-      // 迁到 secrets.json（0600）。先写新库再删旧键，中途崩溃也不会丢凭据。
-      const legacyAdminKey = current.adminKey
-      if (typeof legacyAdminKey === 'string' && legacyAdminKey !== '') {
-        const vault = secrets.load()
-        if (!vault.adminKey) {
-          vault.adminKey = legacyAdminKey
-          secrets.save()
-        }
-        delete current.adminKey
-        settings.save()
-        changed = true
-      } else if ('adminKey' in current) {
-        delete current.adminKey
-        settings.save()
-        changed = true
-      }
-      return { changed, schemaVersion: 2 }
+      return { changed, appliedAny, applied: nextApplied, schemaVersion: next.schemaVersion ?? 1, backupDir }
     },
     dispose() {
       settings.dispose(); accounts.dispose(); routes.dispose(); secrets.dispose()

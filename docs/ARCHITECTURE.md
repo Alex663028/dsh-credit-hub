@@ -84,6 +84,8 @@ runCombo（降级链核心）
 | `src/runtime-state.js` | 进程内/持久化状态边界清单 + 数据目录进程锁（多实例检测） | 优先级五 |
 | `src/single-flight.js` | 单飞（并发共享同一次执行，失败必释放 key） | 正确性 |
 | `src/cross-process-lock.js` | 跨进程文件锁（owner token + 心跳）+ `withLock` | 多实例 |
+| `src/channel-health.js` | 渠道健康画像 + 陈旧目录兜底（来源失败保留旧清单） | 渠道风险 |
+| `src/async-boundary.js` | 统一异步边界：标准化超时/取消、任务注册表 | 容错 |
 | `src/store.js` | JSON 持久化（原子写 + fsync + 迁移） | |
 | `src/api.js` | 管理面 REST 路由 | |
 | `src/util.js` | mintId / clamp / createRing | |
@@ -98,6 +100,23 @@ runCombo（降级链核心）
 - **管理密钥分库**：`adminKey` 存 `secrets.json`（0600），不进 `settings.json`——后者是 0644 的普通配置且会被 `GET /settings` 原样回显，同库保存等于把密钥交给任何能读页面的人。对外只回 `adminKeySet` 布尔，校验走 `timingSafeEqual`。
 - **SSE 三线同源**：三条协议线共用 `createSSEWriter`，上限/断开/背压/收尾语义只有一处实现。旧版只有 OpenAI 线有 64MB 上限，Anthropic 与 Responses 无上限是可写入 OOM 的真实缺口。
 - **日志不阻塞事件循环**：落盘走内存队列 + 异步批量 flush；队列有上限（溢出丢最旧并告警一次），轮换按已写字节数判断且不丢行。同步 `appendFileSync` + `statSync` + `renameSync` 在网关热路径上会拖慢 SSE 首字节。
+- **诊断数据模式（隐私边界）**：`settings.diagnosticMode` 三档——`metrics`（默认，
+  只收结构化指标：模型/状态/字节/分类，message 一律替换成 `[metrics-only]`）、
+  `detailed`（允许文本与上游错误原文，仍做 `body=` 脱敏）、`off`（完全静默）。
+  落盘、内存环、`/logs` API 三处都必须过这一道——任何一处漏掉边界就名存实亡。
+- **渠道健康画像**：每个来源的成功/失败时间、错误分类、连续失败、延迟、**恢复时间**
+  （从连续失败回到成功的那一刻）。`GET /metrics/export` 一次拿走全部渠道健康 +
+  熔断 + 目录 + 网关 + 用量——没有导出接口时这些只能人肉翻日志，无法发现趋势恶化。
+- **陈旧目录兜底**：来源失败时保留上次成功清单并逐条打 `stale: true`，绝不因为一个
+  渠道失败就让它从目录里整段消失；上游 discover 失败同样保留旧清单并标记陈旧。
+- **迁移状态机**：迁移按版本声明、顺序执行、已应用的记进 `settings.migrations`；
+  执行前整体备份到 `backup/<stamp>/`；每个迁移应用后立即落盘；任一抛错即中止并带出
+  错误（绝不把失败当成功），数据可从备份恢复。旧版只有 schemaVersion 的安装把该版本
+  当作已应用下界，避免升级后重跑。
+- **统一异步边界**（`src/async-boundary.js`）：`withTimeout` 超时以标准化
+  `AsyncBoundaryError(TIMEOUT)` 拒绝（不再各处 `new Error('timeout')`）、
+  `runScoped` 带 signal+超时并取消工作、`createTaskRegistry` 登记在飞任务
+  （`/metrics` 可见当前并发，dispose 统一取消）。
 - **诊断只落结构指纹**：11128 诊断文件只含键名/类型/长度（深度封顶，敏感键名打码），除白名单枚举外不写任何字符串内容——诊断价值在形状比对，不在正文。
 - **运行时 vs 持久化状态是显式边界**：熔断器、令牌桶、鉴权失败计数、模型目录缓存、11128 负缓存、refresh 单飞队列、渠道包挂载标记、日志队列、千帆 token 缓存全部是**进程内**状态——重启即复位、**不跨实例共享**。持久化的只有 settings / secrets / accounts / routes / usage / gateway key / logs / pack state。这条边界登记在 `src/runtime-state.js`，由 `GET /api/credit-hub/diagnostics` 的 `runtimeState` 字段原样暴露，避免运维把进程内数字当成跨进程事实。
 - **多实例：能安全双开，但网关只有一份**。同一 `{DSH_HOME}` 起第二个实例时：

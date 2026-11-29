@@ -296,17 +296,48 @@ export function createApiRoutes(deps) {
       }
       if (method === 'GET' && routePath === '/logs') {
         // 历史日志里可能还留着旧版写入的请求体，读出一律脱敏
+        const mode = deps.diagnosticMode?.() ?? 'metrics'
         const rows = (typeof deps.logs === 'function' ? deps.logs() : []).map(row => ({
           ...row,
-          ...(typeof row?.message === 'string'
+          ...(typeof row?.message === 'string' && mode !== 'detailed'
+            ? { message: '[metrics-only]' }
+            : {}),
+          ...(typeof row?.message === 'string' && mode === 'detailed'
             ? { message: row.message.replace(/body=[^\n]{0,2000}/g, 'body=[redacted]') }
             : {}),
         }))
-        return send(200, { logs: rows })
+        return send(200, { logs: rows, diagnosticMode: mode })
       }
-      if (method === 'POST' && routePath === '/logs/clear') {
+      if (method === 'GET' && routePath === '/logs/clear') {
         deps.clearLogs()
         return send(200, { ok: true })
+      }
+
+      // ── 可观测性导出：把散在各处的指标一次拿走（趋势/告警/事后排查） ────────
+      // 没有导出接口时，渠道健康/熔断/用量只能靠人肉翻日志；有了它才能接
+      // 外部监控、做趋势对比、事后复盘。
+      if (method === 'GET' && routePath === '/metrics/export') {
+        const breakerRows = typeof hub.breaker === 'function' ? hub.breaker() : {}
+        return send(200, {
+          at: now(),
+          version: typeof deps.version === 'string' ? deps.version : null,
+          diagnosticMode: deps.diagnosticMode?.() ?? 'metrics',
+          channels: {
+            health: typeof hub.channelHealth === 'function' ? hub.channelHealth() : [],
+            sources: typeof hub.sourceStatus === 'function' ? hub.sourceStatus() : {},
+          },
+          breakers: typeof hub.breakerSummary === 'function' ? hub.breakerSummary() : {},
+          breakerEntries: breakerRows,
+          catalog: typeof hub.catalogStatus === 'function' ? hub.catalogStatus() : {},
+          gateway: {
+            running: gateway.running,
+            bind: gateway.running ? gateway.bind() : null,
+            stats: gateway.stats(),
+            blockedReason: typeof gateway.blockedReason === 'function' ? gateway.blockedReason() : null,
+          },
+          usage: typeof deps.usage === 'function' ? deps.usage() : [],
+          runtimeState: typeof deps.runtimeState === 'function' ? deps.runtimeState() : null,
+        })
       }
 
       // ── workbuddy channel ──────────────────────────────────────────────────

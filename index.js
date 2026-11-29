@@ -24,6 +24,7 @@ import { createWorkbuddyAdapter } from './src/workbuddy-adapter.js'
 import { createRing, now } from './src/util.js'
 import { createLogFile } from './src/log-file.js'
 import { createProcessLock, runtimeStateReport } from './src/runtime-state.js'
+import { createTaskRegistry } from './src/async-boundary.js'
 
 const require = createRequire(import.meta.url)
 // 版本号每次启动时从磁盘重读：`set_bundle` 开关重挂只重配 Loader entry，不清
@@ -64,6 +65,8 @@ try {
     thinkingOffByDefault: Schema.boolean().default(false).description('调用方未指定思考强度时默认关思考（提升简单客户端兼容性）'),
     opencode: Schema.boolean().default(true).description('启用 OpenCode 匿名免费车道（关闭时跳过其适配器注册）'),
     packGateway: Schema.boolean().default(false).description('渠道包自带 8326 网关（单网关策略下保持关闭）'),
+    diagnosticMode: Schema.union(['off', 'metrics', 'detailed']).default('metrics')
+      .description('诊断数据模式：metrics 只收结构化指标（默认）；detailed 允许详细内容与上游错误原文；off 完全静默'),
   }).description('积分汇通')
 } catch (error) {
   // 旧版静默吞掉：link: 协议下 peerDeps 不解析时完全无感，配置面板降级不明不白
@@ -85,12 +88,15 @@ const SETTINGS_DEFAULTS = {
   // 模型以 pk/opencode/<model> 汇入 8330 网关；与 ofm 共存时它会自行避让。
   opencode: true,
   packGateway: false,
+  // 诊断数据模式（隐私）：默认 metrics——只收结构化指标（模型/状态/字节/分类），
+  // 不收任何可能含对话内容的文本。排查具体问题时再显式切 detailed。
+  diagnosticMode: 'metrics',
 }
 
 /** llm 是唯一硬依赖：没有它本插件无事可做，其余服务缺席只降级单个功能。 */
 export const inject = ['llm']
 
-const SETTINGS_KEYS = ['enabled', 'gatewayEnabled', 'gatewayPort', 'accountPack', 'defaultMaxTokens', 'autoCheckin', 'onboardingSeen', 'modelDisabled', 'chainSilenceMs', 'singleSilenceMs', 'singleTurnMaxMs', 'packGateway', 'thinkingOffByDefault', 'schemaVersion', 'allowQueryKey', 'adminKey']
+const SETTINGS_KEYS = ['enabled', 'gatewayEnabled', 'gatewayPort', 'accountPack', 'defaultMaxTokens', 'autoCheckin', 'onboardingSeen', 'modelDisabled', 'chainSilenceMs', 'singleSilenceMs', 'singleTurnMaxMs', 'packGateway', 'thinkingOffByDefault', 'schemaVersion', 'allowQueryKey', 'adminKey', 'diagnosticMode']
 
 export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console
@@ -129,6 +135,9 @@ export function apply(ctx, config = {}) {
   // 内存缓冲 + 异步批量 flush（队列有上限，溢出丢最旧并只告警一次）。
   // 第二实例（satellite）写自己的分片文件，不与主实例互相覆盖。
   const instanceId = otherInstance === null ? 'primary' : `satellite-${process.pid}`
+  // 在飞任务注册表（统一异步边界）：周期任务等长驻任务登记于此，
+  // /metrics/export 可看到「当前并发/在飞任务」，dispose 时统一取消。
+  const taskRegistry = createTaskRegistry()
   const logFile = otherInstance === null
     ? path.join(stores.dir, 'logs.jsonl')
     : path.join(stores.dir, `logs.${instanceId}.jsonl`)
@@ -138,6 +147,18 @@ export function apply(ctx, config = {}) {
     onDrop: dropped => logger.warn?.(`credit-hub: 运行日志积压过多，已丢弃最旧的 ${dropped} 条（磁盘写入跟不上）`),
   })
   const appendLog = row => { logSink.push(row) }
+  // 诊断数据模式（隐私）：metrics 只留结构化字段，detailed 才允许文本内容。
+  // 落盘与内存环、/logs API 三处都必须过这一道——任何一处漏掉，隐私边界就名存实亡。
+  const diagnosticMode = () => {
+    const value = settings().diagnosticMode
+    return value === 'detailed' || value === 'off' ? value : 'metrics'
+  }
+  const redactForMode = (row, mode) => {
+    if (mode === 'detailed') return row
+    // metrics：保留结构化字段（scope/at/level/模型/状态/字节），丢弃可能含对话的 message
+    const { message, ...rest } = row
+    return { ...rest, message: message === undefined ? undefined : '[metrics-only]' }
+  }
   if (otherInstance !== null) {
     logger.warn?.(`credit-hub: 同一数据目录已有另一个实例` +
       `（pid=${otherInstance.pid} host=${otherInstance.host ?? '?'}），本实例继续启动但**不持有**数据目录锁。` +
@@ -152,14 +173,21 @@ export function apply(ctx, config = {}) {
     if (typeof full.message === 'string') {
       full.message = full.message.replace(/body=[^\n]{0,2000}/g, 'body=[redacted]').slice(0, 2000)
     }
-    logRing.push(full)
-    appendLog(full)
+    const mode = diagnosticMode()
+    const stored = mode === 'off' ? null : redactForMode(full, mode)
+    if (stored !== null) {
+      logRing.push(stored)
+      appendLog(stored)
+    }
   }
   const warn = message => {
     logger.warn?.(`credit-hub: ${message}`)
+    const mode = diagnosticMode()
+    if (mode === 'off') return
     const full = { at: now(), level: 'warn', message: String(message).slice(0, 500) }
-    logRing.push(full)
-    appendLog(full)
+    const stored = redactForMode(full, mode)
+    logRing.push(stored)
+    appendLog(stored)
   }
   let packStatus = { mounted: false, reason: 'pending' }
 
@@ -341,6 +369,8 @@ export function apply(ctx, config = {}) {
             heartbeatAt: otherInstance.heartbeatAt,
           },
         },
+        // 在飞任务（统一异步边界的可观测面）
+        tasks: taskRegistry.snapshot(),
       }),
       usage: () => [...usageStats.entries()].map(([model, row]) => {
         // 可观测性（清单 #11）：TTFB/总耗时样本 → P50/P95 分位（最近 20 个样本）
@@ -352,9 +382,14 @@ export function apply(ctx, config = {}) {
         }
         return { model, ...row, ttfb: quantile(row.ttfbSamples), latency: quantile(row.totalSamples) }
       }).sort((a, b) => (b.ok + b.failed) - (a.ok + a.failed)).slice(0, 12),
-      logs: () => logRing.list(),
+      logs: () => {
+        const mode = diagnosticMode()
+        return mode === 'off' ? [] : logRing.list().map(row => redactForMode(row, mode))
+      },
       clearLogs: () => logRing.clear(),
       log, warn,
+      /** 诊断数据模式（metrics/detailed/off）——/logs 与诊断端点据此决定是否回文本。 */
+      diagnosticMode,
     })
     scoped.effect(() => scoped.webServer.register({ kind: 'prefix', path: '/api/credit-hub', handler: api }), 'credit-hub: api routes')
     logger.info?.('credit-hub: 管理面已挂载 /api/credit-hub')
@@ -425,6 +460,10 @@ export function apply(ctx, config = {}) {
       warn(`周期任务失败：${error?.message ?? error}`)
     }
   }
+  const tickTask = taskRegistry.register('periodic-tick', {
+    label: '周期任务（签到/广播/目录刷新）',
+    cancel: () => { clearInterval(timer); clearTimeout(startTimer) },
+  })
   const timer = setInterval(() => { void tick() }, 30 * 60_000)
   timer.unref?.()
   // 句柄必须保存并在 dispose 清理：旧版卸载后 20s 仍会跑一次 tick
@@ -441,12 +480,15 @@ export function apply(ctx, config = {}) {
     disposed = true
     clearInterval(timer)
     clearTimeout(startTimer)
+    tickTask?.()
     for (const handle of bootBroadcasts) clearTimeout(handle)
     flushUsage()
     // 日志队列末尾落盘（异步；close 内部已吞异常，不阻塞卸载）
     void logSink.close()
     // 释放进程锁（只删自己的锁，避免误删新占用者）
     processLock.release()
+    // 取消全部在飞任务（统一异步边界的清理面）
+    taskRegistry.dispose()
     try { packDispose?.() } catch (error) { warn(`credit-hub: account pack 卸载失败：${error?.message ?? error}`) }
     packDispose = null
     void gateway.stop().catch(error => warn(`credit-hub: 网关关闭失败：${error?.message ?? error}`))

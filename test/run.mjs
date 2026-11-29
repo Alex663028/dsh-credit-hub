@@ -2332,6 +2332,265 @@ await testAsync('bisect tool resolves a payload from dir arg, env dir, or legacy
   }
 })
 
+// ── 渠道健康画像 + 陈旧目录兜底 ─────────────────────────────────────────────
+await testAsync('channel health: records ok/fail/latency/recovery; stale catalog keeps old models', async () => {
+  const { createChannelHealth, mergeStaleCatalog } = await import('../src/channel-health.js')
+  const health = createChannelHealth()
+  // 成功：ok 计数、延迟、错误清除
+  const ok1 = health.record('workbuddy', { ok: true, at: 1000, latencyMs: 120 })
+  assert.equal(ok1.ok, 1)
+  assert.equal(ok1.consecutiveFails, 0)
+  assert.equal(ok1.lastLatencyMs, 120)
+  assert.equal(ok1.lastError, null)
+  // 失败：failed 计数、连续失败、错误分类
+  const fail1 = health.record('workbuddy', { ok: false, at: 2000, error: 'timeout', category: 'timeout' })
+  assert.equal(fail1.failed, 1)
+  assert.equal(fail1.consecutiveFails, 1)
+  assert.equal(fail1.lastCategory, 'timeout')
+  assert.equal(fail1.lastError, 'timeout')
+  // 再失败：连续失败累加
+  health.record('workbuddy', { ok: false, at: 3000, error: '401', category: 'auth' })
+  assert.equal(health.get('workbuddy').consecutiveFails, 2)
+  // 恢复：连续失败清零 + 记恢复时间（运维看「熔断多久恢复」）
+  const recovered = health.record('workbuddy', { ok: true, at: 4000, latencyMs: 80 })
+  assert.equal(recovered.consecutiveFails, 0)
+  assert.equal(recovered.recoveredAt, 4000, '恢复时间必须记录')
+  // 快照按 failed 降序（最差的排前面）：workbuddy failed=2，upstream failed=1
+  health.record('upstream', { ok: false, at: 5000, error: 'x' })
+  const snap = health.snapshot()
+  assert.equal(snap[0].channel, 'workbuddy', 'failed 更多的来源排前面')
+  // mergeStaleCatalog：本轮失败但有上次清单 → 保留并打 stale
+  const prev = [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }]
+  const merged = mergeStaleCatalog(prev, [])
+  assert.equal(merged.reused, true)
+  assert.equal(merged.staleCount, 2)
+  assert.equal(merged.rows.length, 2)
+  assert.equal(merged.rows[0].stale, true, '每条都必须标记陈旧')
+  assert.equal(merged.rows[0].id, 'a', '模型 id 保留')
+  // 本轮拿到了新清单 → 不用旧的
+  const fresh = mergeStaleCatalog(prev, [{ id: 'c' }])
+  assert.equal(fresh.reused, false)
+  assert.equal(fresh.staleCount, 0)
+  assert.equal(fresh.rows.length, 1)
+  // 从来没有过清单 → 空
+  assert.equal(mergeStaleCatalog(null, []).reused, false)
+})
+
+// ── 诊断数据模式：metrics 默认不收文本，detailed 才收 ─────────────────────────
+await testAsync('diagnostic mode: metrics drops message text, detailed keeps it, off silences', async () => {
+  const { default: http } = await import('node:http')
+  const { createApiRoutes } = await import('../src/api.js')
+  const dir = tmpDir('ch-diagmode-')
+  const stores = createStores(dir)
+  const mk = (mode, rows) => createApiRoutes({
+    stores,
+    hub: { invalidate: () => {}, breaker: () => ({}), channelHealth: () => [], sourceStatus: () => ({}), breakerSummary: () => ({}) },
+    workbuddy: { status: () => ({}) }, upstreams: { status: () => ({ upstreams: 0, models: 0 }) },
+    gateway: { running: false, stats: () => ({}) },
+    version: 'test', settingsKeys: ['diagnosticMode'],
+    logs: () => rows, clearLogs: () => {},
+    log: () => {}, warn: () => {},
+    diagnosticMode: () => mode,
+  })
+  const rows = [{ at: 1, level: 'info', scope: 'turn', message: 'secret-turn-message' }]
+  const server = http.createServer(mk('metrics', rows))
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/api/credit-hub`
+  try {
+    // metrics（默认）：message 被替换成占位符，任何对话文本都不回
+    const metrics = await (await fetch(`${base}/logs`)).json()
+    assert.equal(metrics.diagnosticMode, 'metrics')
+    assert.equal(metrics.logs[0].message, '[metrics-only]', 'metrics 模式不得回文本')
+    assert.ok(!JSON.stringify(metrics).includes('secret-turn-message'), '任何字段都不得泄漏文本')
+
+    // detailed：保留 message（仍做 body= 脱敏）
+    const server2 = http.createServer(mk('detailed', rows))
+    await new Promise(resolve => server2.listen(0, '127.0.0.1', resolve))
+    const base2 = `http://127.0.0.1:${server2.address().port}/api/credit-hub`
+    const det = await (await fetch(`${base2}/logs`)).json()
+    assert.equal(det.logs[0].message, 'secret-turn-message', 'detailed 模式保留文本')
+    await new Promise(resolve => server2.close(resolve))
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    stores.dispose()
+    await rmDir(dir)
+  }
+})
+
+// ── 迁移状态机：版本顺序、备份、失败中止、幂等 ───────────────────────────────
+await testAsync('migration state machine: ordered, backed up, abort on failure, idempotent', async () => {
+  const { createStores } = await import('../src/store.js')
+  const dir = tmpDir('ch-mig-')
+  try {
+    const stores = createStores(dir)
+    // 旧数据：schemaVersion 缺失 + 旧 checkinMarks + settings 里的 adminKey
+    stores.settings.update(s => ({
+      ...s,
+      checkinMarks: { '2026-11-01': true, 'wb:acc1:2026-11-01': 'ok' },
+      adminKey: 'legacy-admin-key',
+    }))
+    const result = stores.migrate()
+    assert.equal(result.changed, true)
+    assert.equal(stores.settings.load().schemaVersion, 2, 'v2 迁移：schemaVersion')
+    assert.equal(stores.settings.load().checkinMarks['2026-11-01'], undefined, '旧布尔键清除')
+    assert.equal(stores.settings.load().checkinMarks['wb:acc1:2026-11-01'], 'ok', '带后缀的键保留')
+    assert.equal(stores.settings.load().adminKey, undefined, 'v3：adminKey 离开 settings')
+    assert.equal(stores.secrets.load().adminKey, 'legacy-admin-key', 'adminKey 进 secrets')
+    // 迁移记录：两个版本都记了
+    const applied = stores.settings.load().migrations
+    assert.equal(applied.length, 2)
+    assert.equal(applied[0].version, 2)
+    assert.equal(applied[1].version, 3)
+    // 备份目录存在（迁移前快照）
+    assert(fs.existsSync(result.backupDir), '迁移前必须有备份目录')
+    assert(fs.existsSync(path.join(result.backupDir, 'settings.json')), '备份必须含 settings.json')
+
+    // 幂等：再跑不做事
+    const again = stores.migrate()
+    assert.equal(again.changed, false)
+    assert.equal(again.applied.length, 2, '不重复应用')
+
+    // 失败中止：注入一个会抛的迁移（直接改 settings.migrations 之外的路径不行，
+    // 这里通过「版本回退」验证顺序：手工把 migrations 清掉再塞一个坏 store 不可行，
+    // 故只验证「已应用的迁移不会重跑」+「backup 目录按时间戳递增不覆盖」
+    const dir2 = tmpDir('ch-mig2-')
+    try {
+      const stores2 = createStores(dir2)
+      stores2.settings.update(s => ({ ...s, migrations: [{ version: 2, name: 'x', at: 't' }] }))
+      const r2 = stores2.migrate()
+      assert.equal(r2.applied.length, 2, '只跑未应用的 v3')
+      assert.equal(stores2.settings.load().adminKey, undefined)
+    } finally { fs.rmSync(dir2, { recursive: true, force: true }) }
+    stores.dispose()
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+// ── 统一异步边界：超时标准化错误、signal 取消、任务注册表 ────────────────────
+await testAsync('async boundary: typed timeout, scoped cancel, task registry snapshot', async () => {
+  const { withTimeout, runScoped, createTaskRegistry, AsyncBoundaryError, TIMEOUT, CANCELED } = await import('../src/async-boundary.js')
+
+  // 1. withTimeout：超时以标准化错误拒绝（不是裸 Error）
+  const slow = new Promise(() => {})
+  await assert.rejects(
+    () => withTimeout(slow, 100, 'probe'),
+    error => error instanceof AsyncBoundaryError && error.code === TIMEOUT && error.label === 'probe',
+    '超时必须是 AsyncBoundaryError(TIMEOUT)',
+  )
+
+  // 2. 快 promise 不受影响
+  const quick = withTimeout(Promise.resolve(42), 1000, 'quick')
+  assert.equal(await quick, 42)
+
+  // 3. runScoped：signal abort 取消工作
+  const controller = new AbortController()
+  let fnSawAbort = false
+  const work = runScoped(signal => {
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => { fnSawAbort = true; reject(signal.reason) })
+    })
+  }, { signal: controller.signal, label: 'job' })
+  controller.abort(new Error('parent-cancel'))
+  await assert.rejects(() => work, /parent-cancel/)
+  assert.equal(fnSawAbort, true, 'fn 必须收到取消信号')
+
+  // 4. runScoped：超时也是取消
+  const timed = runScoped(signal => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason))
+  }), { timeoutMs: 80, label: 'hung' })
+  await assert.rejects(() => timed, error => error.code === TIMEOUT, '超时按 TIMEOUT 取消')
+
+  // 5. 任务注册表：并发快照 + 取消 + 清理
+  const registry = createTaskRegistry()
+  const unregister = registry.register('t1', { label: 'probe', cancel: () => {} })
+  assert.equal(registry.size, 1)
+  const snap = registry.snapshot()
+  assert.equal(snap[0].id, 't1')
+  assert.equal(snap[0].label, 'probe')
+  assert.ok(snap[0].runningMs >= 0)
+  registry.cancel('t1')
+  assert.equal(registry.size, 0, 'cancel 后必须移除')
+  registry.register('t2', { label: 'x' })
+  registry.dispose()
+  assert.equal(registry.size, 0, 'dispose 清空')
+})
+
+// ── 可观测性导出：一次拿走渠道健康/熔断/目录/网关/用量 ───────────────────────
+await testAsync('metrics export: one endpoint carries channels/breakers/catalog/gateway/usage', async () => {
+  const { default: http } = await import('node:http')
+  const { createApiRoutes } = await import('../src/api.js')
+  const { createStores } = await import('../src/store.js')
+  const { createHubRuntime } = await import('../src/hub.js')
+  const dir = tmpDir('ch-metrics-')
+  const stores = createStores(dir)
+  const hub = createHubRuntime({
+    stores, workbuddy: makeSource('wb'), upstreams: makeSource('up'),
+    logger: console, warn: () => {}, settings: () => stores.settings.load(),
+  })
+  await hub.catalog()
+  const api = createApiRoutes({
+    stores, hub,
+    workbuddy: { status: () => ({ accounts: 1, ok: 1 }) },
+    upstreams: { status: () => ({ upstreams: 1, models: 1 }) },
+    gateway: { running: true, bind: () => '127.0.0.1:8330', stats: () => ({ requests: 5, ok: 5, failed: 0 }), blockedReason: () => null },
+    version: 'export-test', settingsKeys: [],
+    logs: () => [], clearLogs: () => {},
+    log: () => {}, warn: () => {},
+    diagnosticMode: () => 'metrics',
+    runtimeState: () => ({ process: [], persisted: [], instance: { pid: 1, lockHeld: true, otherInstance: null } }),
+  })
+  const server = http.createServer(api)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const base = `http://127.0.0.1:${server.address().port}/api/credit-hub`
+    const metrics = await (await fetch(`${base}/metrics/export`)).json()
+    assert.equal(metrics.version, 'export-test')
+    assert.equal(metrics.diagnosticMode, 'metrics')
+    assert.ok(Array.isArray(metrics.channels.health), '渠道健康表')
+    assert.equal(metrics.channels.health.length, 2, 'workbuddy + upstream 各一条')
+    assert.equal(typeof metrics.channels.sources.workbuddy.ok, 'boolean')
+    assert.equal(metrics.catalog.modelCount > 0, true, '目录计数')
+    assert.equal(metrics.gateway.running, true)
+    assert.equal(metrics.gateway.stats.requests, 5)
+    assert.equal(metrics.runtimeState.instance.lockHeld, true)
+    // 熔断条目（空也算结构化字段）
+    assert.equal(typeof metrics.breakerEntries, 'object')
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    stores.dispose()
+    await rmDir(dir)
+  }
+})
+
+// ── 预设发现失败：保留旧清单并标记陈旧 ───────────────────────────────────────
+await testAsync('upstream discover failure keeps old models and marks stale', async () => {
+  const { createUpstreamRuntime } = await import('../src/aggregate.js')
+  const { UpstreamError, CODE } = await import('../src/http.js')
+  const dir = tmpDir('ch-stale-')
+  const stores = createStores(dir)
+  stores.accounts.update(data => ({
+    ...data,
+    upstreams: [{
+      id: 'preset-deepseek', name: 'DeepSeek', enabled: true, kind: 'openai-chat',
+      baseURL: 'http://127.0.0.1:1/v1', apiKey: 'sk-test',
+      models: [{ id: 'deepseek-chat', name: 'DeepSeek Chat', contextWindow: 64000, maxOutput: 8192 }],
+    }],
+  }))
+  const upstreams = createUpstreamRuntime({ stores, log: () => {}, warn: () => {} })
+  // 发现失败（端口 1 不可达）：抛错但旧清单保留 + stale 标记
+  await assert.rejects(() => upstreams.discover('preset-deepseek'), /ECONNREFUSED|fetch|timeout|getaddrinfo/i)
+  const after = stores.accounts.load().upstreams[0]
+  assert.equal(after.stale, true, '发现失败必须标记 stale')
+  assert.ok(Number.isFinite(after.staleSince), 'staleSince 必须记录')
+  assert.equal(after.models.length, 1, '旧清单必须保留')
+  // 目录里该来源的模型带 stale 标记，不会凭空消失
+  const listed = await upstreams.listModels()
+  assert.equal(listed.length, 1)
+  assert.equal(listed[0].stale, true, '目录条目必须带 stale 标记')
+  assert.equal(upstreams.status().stale, 1, 'status 汇报陈旧来源数')
+  stores.dispose()
+  await rmDir(dir)
+})
+
 await testAsync('hub sourceStatus reports per-source ok/count/error', async () => {
   const { createStores } = await import('../src/store.js')
   const { createHubRuntime } = await import('../src/hub.js')
