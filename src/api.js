@@ -190,6 +190,10 @@ export function createApiRoutes(deps) {
             .filter(row => (row.failed ?? 0) > 0)
             .slice(0, 5)
             .map(row => ({ model: row.model, failed: row.failed, lastAt: row.lastAt })),
+          // 运行时 vs 持久化状态边界 + 多实例检测：
+          // 进程内状态（熔断/限流/目录缓存/渠道包标记）重启即复位、不跨实例共享，
+          // 运维排查时不该把这些数字当成跨进程事实。
+          runtimeState: typeof deps.runtimeState === 'function' ? deps.runtimeState() : null,
         })
       }
       if (method === 'GET' && routePath === '/settings') return send(200, { settings: settingsView(stores, settings()) })

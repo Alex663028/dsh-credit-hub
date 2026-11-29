@@ -81,6 +81,7 @@ runCombo（降级链核心）
 | `src/rate-limit.js` | 令牌桶限流 + 鉴权失败计数器 | 优先级六 |
 | `src/sse.js` | 统一 SSE 写出器（三线共用：64MB 上限 / 断开 / 背压 / 幂等收尾） | 优先级四 |
 | `src/log-file.js` | 异步 JSONL 日志（内存队列 + 批量 flush + 无丢行轮换） | 优先级六 |
+| `src/runtime-state.js` | 进程内/持久化状态边界清单 + 数据目录进程锁（多实例检测） | 优先级五 |
 | `src/store.js` | JSON 持久化（原子写 + fsync + 迁移） | |
 | `src/api.js` | 管理面 REST 路由 | |
 | `src/util.js` | mintId / clamp / createRing | |
@@ -96,6 +97,8 @@ runCombo（降级链核心）
 - **SSE 三线同源**：三条协议线共用 `createSSEWriter`，上限/断开/背压/收尾语义只有一处实现。旧版只有 OpenAI 线有 64MB 上限，Anthropic 与 Responses 无上限是可写入 OOM 的真实缺口。
 - **日志不阻塞事件循环**：落盘走内存队列 + 异步批量 flush；队列有上限（溢出丢最旧并告警一次），轮换按已写字节数判断且不丢行。同步 `appendFileSync` + `statSync` + `renameSync` 在网关热路径上会拖慢 SSE 首字节。
 - **诊断只落结构指纹**：11128 诊断文件只含键名/类型/长度（深度封顶，敏感键名打码），除白名单枚举外不写任何字符串内容——诊断价值在形状比对，不在正文。
+- **运行时 vs 持久化状态是显式边界**：熔断器、令牌桶、鉴权失败计数、模型目录缓存、11128 负缓存、refresh 单飞队列、渠道包挂载标记、日志队列、千帆 token 缓存全部是**进程内**状态——重启即复位、**不跨实例共享**。持久化的只有 settings / secrets / accounts / routes / usage / gateway key / logs / pack state。这条边界登记在 `src/runtime-state.js`，由 `GET /api/credit-hub/diagnostics` 的 `runtimeState` 字段原样暴露，避免运维把进程内数字当成跨进程事实。
+- **多实例是显式不支持的**：同一 `{DSH_HOME}` 起第二个实例时，`instance.lock`（含 pid/host/心跳，TTL 90s）能检测到并告警，但**不阻断启动**（双开比起不来好；端口冲突由 listen 的 EADDRINUSE 兜住）。为什么不能多实例：refresh 必须单飞（上游反重放 12153）、渠道包 8326 只允许一份、settings/logs/usage 后写者胜。要支持多实例需要把这几处换成文件锁 + IPC，属于后续工作。
 
 ## 测试与 CI
 

@@ -1826,6 +1826,82 @@ await testAsync('SSE writer: uniform cap, idempotent end, abort-aware across all
   assert.equal(res6.chunks[1], 'event: message_delta\ndata: {"type":"message_delta"}\n\n')
 })
 
+// ── 运行时状态边界 + 多实例进程锁 ───────────────────────────────────────────
+await testAsync('runtime state registry + process lock detects a second instance', async () => {
+  const { runtimeStateReport, RUNTIME_STATE, PERSISTED_STATE, createProcessLock } = await import('../src/runtime-state.js')
+  const dir = tmpDir('ch-lock-')
+  try {
+    // 1. 清单：进程内状态必须显式标注 scope / 复位语义 / 多实例影响
+    const report = runtimeStateReport()
+    assert(report.process.length >= 8, `进程内状态条目过少（${report.process.length}）`)
+    assert(report.persisted.length >= 6)
+    assert.equal(report.singleProcessAssumed, true, '必须显式声明单进程假设')
+    for (const row of RUNTIME_STATE) {
+      for (const field of ['key', 'module', 'scope', 'resetsOn', 'impact']) {
+        assert(row[field], `RUNTIME_STATE.${row.key ?? '?'} 缺字段 ${field}`)
+      }
+    }
+    // 「进程内」的条目必须说明复位语义，不能留空
+    for (const row of RUNTIME_STATE.filter(item => item.scope.startsWith('process'))) {
+      assert(['process-restart', 'process-exit', 'restart-or-invalidate', 'restart-or-clearModelCache', 'restart-reloads-from-disk'].includes(row.resetsOn),
+        `${row.key} 的 resetsOn 未归一化：${row.resetsOn}`)
+    }
+    // 关键状态必须登记（漏登记等于运维看不到）
+    const keys = new Set(RUNTIME_STATE.map(row => row.key))
+    for (const required of ['breaker', 'rateLimit', 'catalogCache', 'workbuddyLogin', 'packMountFlag', 'logQueue']) {
+      assert(keys.has(required), `关键进程内状态未登记：${required}`)
+    }
+    // 持久化清单必须含管理密钥与其隔离位置
+    const secrets = PERSISTED_STATE.find(row => row.key === 'secrets')
+    assert(secrets && secrets.file === 'secrets.json', '管理密钥必须登记为独立持久化文件')
+
+    // 2. 单进程：拿到锁
+    const lockFile = path.join(dir, 'instance.lock')
+    const a = createProcessLock({ file: lockFile })
+    assert.equal(a.acquire().acquired, true, '首个实例必须拿到锁')
+    assert.equal(a.held, true)
+    assert(fs.existsSync(lockFile), '锁文件必须落盘')
+    const onDisk = JSON.parse(fs.readFileSync(lockFile, 'utf8'))
+    assert.equal(onDisk.pid, process.pid)
+    assert(Number.isFinite(onDisk.heartbeatAt))
+    assert.equal(a.occupant(), null, '自己持有的锁不算他人占用')
+
+    // 3. 模拟第二个进程：占用者 pid 存活（伪造为当前 pid 之外的存活进程）
+    //    用 1 号进程（POSIX 上必然存在）或当前进程的父进程作替身。
+    const alivePid = process.ppid && process.ppid > 0 ? process.ppid : 1
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: alivePid, host: 'other-host', startedAt: Date.now(), heartbeatAt: Date.now() }))
+    const b = createProcessLock({ file: lockFile, ttlMs: 60_000 })
+    const occupant = b.occupant()
+    assert(occupant !== null, `存活 pid（${alivePid}）的锁必须被识别为占用`)
+    assert.equal(occupant.pid, alivePid)
+    const attempt = b.acquire()
+    assert.equal(attempt.acquired, false, '第二个实例不得抢占存活实例的锁')
+    assert.equal(attempt.occupant.pid, alivePid)
+    assert.equal(b.held, false)
+    // 未持锁时 release 不得删掉别人的锁
+    b.release()
+    assert(fs.existsSync(lockFile), '未持锁的实例 release 不得删除他人锁文件')
+
+    // 4. 过期 / 死进程的锁可以被接管
+    const staleFile = path.join(dir, 'stale.lock')
+    fs.writeFileSync(staleFile, JSON.stringify({ pid: 999_999_999, host: 'gone', startedAt: 0, heartbeatAt: 0 }))
+    const c = createProcessLock({ file: staleFile, ttlMs: 1000 })
+    assert.equal(c.occupant(), null, '死进程的锁必须视为可用')
+    assert.equal(c.acquire().acquired, true, '死进程的锁必须能被接管')
+    assert.equal(c.release(), true)
+    assert.equal(fs.existsSync(staleFile), false, '释放后锁文件必须删除')
+
+    // 5. 心跳过期（进程还活着但长时间无心跳）同样可接管
+    const expiredFile = path.join(dir, 'expired.lock')
+    const nowMs = Date.now()
+    fs.writeFileSync(expiredFile, JSON.stringify({ pid: alivePid, host: 'other-host', startedAt: nowMs - 600_000, heartbeatAt: nowMs - 600_000 }))
+    const d = createProcessLock({ file: expiredFile, ttlMs: 5000, clock: () => nowMs })
+    assert.equal(d.occupant(), null, '心跳超时的锁必须视为可用')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 await testAsync('hub sourceStatus reports per-source ok/count/error', async () => {
   const { createStores } = await import('../src/store.js')
   const { createHubRuntime } = await import('../src/hub.js')

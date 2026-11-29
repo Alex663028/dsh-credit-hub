@@ -23,6 +23,7 @@ import { createPackBridge } from './src/pack-bridge.js'
 import { createWorkbuddyAdapter } from './src/workbuddy-adapter.js'
 import { createRing, now } from './src/util.js'
 import { createLogFile } from './src/log-file.js'
+import { createProcessLock, runtimeStateReport } from './src/runtime-state.js'
 
 const require = createRequire(import.meta.url)
 // 版本号每次启动时从磁盘重读：`set_bundle` 开关重挂只重配 Loader entry，不清
@@ -94,6 +95,13 @@ const SETTINGS_KEYS = ['enabled', 'gatewayEnabled', 'gatewayPort', 'accountPack'
 export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console
   const stores = createStores()
+  // 数据目录级建议性进程锁：同一 {DSH_HOME} 起第二个实例时能检测到并告警。
+  // 很多状态是进程内的（熔断/限流/refresh 单飞/渠道包挂载），双开会静默互相
+  // 覆盖 settings/logs/usage，且抢 8326 端口。拿不到锁也继续启动——双开比
+  // 起不来好，真正的端口冲突由 listen 的 EADDRINUSE 兜住。
+  const processLock = createProcessLock({ file: path.join(stores.dir, 'instance.lock') })
+  const lockResult = processLock.acquire()
+  const otherInstance = lockResult.acquired === false ? lockResult.occupant : null
   // 数据格式迁移只跑一次：老版本的 checkinMarks 布尔键、缺失的 schemaVersion
   stores.migrate?.()
   // 分层配置：DEFAULTS < 宿主 config（profile patch）< settings.json。
@@ -112,6 +120,11 @@ export function apply(ctx, config = {}) {
     onDrop: dropped => logger.warn?.(`credit-hub: 运行日志积压过多，已丢弃最旧的 ${dropped} 条（磁盘写入跟不上）`),
   })
   const appendLog = row => { logSink.push(row) }
+  if (otherInstance !== null) {
+    logger.warn?.(`credit-hub: 同一数据目录已有另一个实例` +
+      `（pid=${otherInstance.pid} host=${otherInstance.host ?? '?'}），本实例继续启动但**不持有**数据目录锁。` +
+      '进程内状态（熔断/限流/refresh 单飞/渠道包挂载）不跨实例共享，两边会互相覆盖 settings/logs/usage；建议只保留一个实例。')
+  }
   const log = row => {
     // 兼容历史调用方误传字符串（旧版会把字符串展开成逐字符畸形日志）
     const input = typeof row === 'string' ? { message: row }
@@ -273,6 +286,20 @@ export function apply(ctx, config = {}) {
       settingsKeys: SETTINGS_KEYS,
       packStatus: () => packStatus,
       broadcast: broadcastCatalogChanged,
+      // 运行时/持久化状态边界 + 多实例检测，供 /diagnostics 直接暴露
+      runtimeState: () => ({
+        ...runtimeStateReport(),
+        instance: {
+          pid: process.pid,
+          lockHeld: processLock.held,
+          otherInstance: otherInstance === null ? null : {
+            pid: otherInstance.pid,
+            host: otherInstance.host,
+            startedAt: otherInstance.startedAt,
+            heartbeatAt: otherInstance.heartbeatAt,
+          },
+        },
+      }),
       usage: () => [...usageStats.entries()].map(([model, row]) => {
         // 可观测性（清单 #11）：TTFB/总耗时样本 → P50/P95 分位（最近 20 个样本）
         const quantile = samples => {
@@ -376,6 +403,8 @@ export function apply(ctx, config = {}) {
     flushUsage()
     // 日志队列末尾落盘（异步；close 内部已吞异常，不阻塞卸载）
     void logSink.close()
+    // 释放进程锁（只删自己的锁，避免误删新占用者）
+    processLock.release()
     try { packDispose?.() } catch (error) { warn(`credit-hub: account pack 卸载失败：${error?.message ?? error}`) }
     packDispose = null
     void gateway.stop().catch(error => warn(`credit-hub: 网关关闭失败：${error?.message ?? error}`))
