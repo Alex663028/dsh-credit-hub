@@ -61,8 +61,11 @@ export function saveApiKey(gatewayDir, key) {
   return key
 }
 
-export function startGateway({ stores, hub, logger, settings, log }) {
+export function startGateway({ stores, hub, logger, settings, log, sseCapBytes = DEFAULT_SSE_CAP }) {
   let apiKey = loadOrCreateApiKey(stores.gatewayDir)
+  // 响应字节上限：三条协议线共用。可注入是为了让测试能用小额度复现截断
+  // （真跑 64MB 会拖垮 CI）；线上永远走默认值。
+  const capBytes = Number.isFinite(sseCapBytes) && sseCapBytes > 0 ? sseCapBytes : DEFAULT_SSE_CAP
   let servers = []
   let stats = { requests: 0, ok: 0, failed: 0, lastAt: 0, rateLimited: 0 }
   let starting = null
@@ -155,7 +158,7 @@ export function startGateway({ stores, hub, logger, settings, log }) {
     // 响应增长上限（优先级六/C4）：三条线共用 createSSEWriter 的 64MB 上限 +
     // 断开/背压/收尾语义。失控上游吐无限内容时在客户端侧截断，而不是任由
     // 内存与带宽被吃光。截断以 error 帧收尾。
-    const out = createSSEWriter({ res, capBytes: DEFAULT_SSE_CAP })
+    const out = createSSEWriter({ res, capBytes })
     const frame = payload => out.writeData(payload)
     const base = { id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model }
     let toolIndex = 0
@@ -196,7 +199,7 @@ export function startGateway({ stores, hub, logger, settings, log }) {
         }
       }
       if (out.capped && failure === null) {
-        failure = { message: `响应超过 ${Math.round(DEFAULT_SSE_CAP / 1024 / 1024)}MB 上限，已截断`, code: 'RESPONSE_CAP' }
+        failure = { message: `响应超过 ${Math.max(1, Math.round(capBytes / 1024))}KB 上限，已截断`, code: 'RESPONSE_CAP' }
       }
       if (out.aborted) return { ok: false, usage, error: { message: 'client disconnected', code: 'CLIENT_GONE' } }
       // 截断说明帧本身必须能写出去：先解除 cap 再收尾
@@ -280,7 +283,7 @@ export function startGateway({ stores, hub, logger, settings, log }) {
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
     })
-    const out = createSSEWriter({ res, capBytes: DEFAULT_SSE_CAP })
+    const out = createSSEWriter({ res, capBytes })
     const frame = payload => out.writeEvent(payload.type, payload)
     let nextIndex = 0
     let openIndex = null
@@ -330,12 +333,14 @@ export function startGateway({ stores, hub, logger, settings, log }) {
         }
       }
       if (out.capped && failure === null) {
-        failure = { message: `响应超过 ${Math.round(DEFAULT_SSE_CAP / 1024 / 1024)}MB 上限，已截断`, code: 'RESPONSE_CAP' }
+        failure = { message: `响应超过 ${Math.max(1, Math.round(capBytes / 1024))}KB 上限，已截断`, code: 'RESPONSE_CAP' }
       }
       if (out.aborted) return { ok: false, usage, error: { message: 'client disconnected', code: 'CLIENT_GONE' } }
       if (out.capped) out.allowFinalFrame()
       if (failure !== null) {
-        frame({ type: 'error', error: { type: 'api_error', message: String(failure.message ?? 'upstream error') } })
+        // 带上 code：Anthropic 协议本身只有 type/message，附加 code 是增量字段，
+        // 让截断（RESPONSE_CAP）等可编程判定的原因不被 message 文案吞掉。
+        frame({ type: 'error', error: { type: 'api_error', message: String(failure.message ?? 'upstream error'), ...(failure.code ? { code: failure.code } : {}) } })
         out.end()
         return { ok: false, usage, error: failure }
       }
@@ -445,7 +450,7 @@ export function startGateway({ stores, hub, logger, settings, log }) {
     const call = await hub.adapter.prepareCall(hub.route, model)
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' })
     const responseId = `resp_${Date.now().toString(36)}`
-    const out = createSSEWriter({ res, capBytes: DEFAULT_SSE_CAP })
+    const out = createSSEWriter({ res, capBytes })
     const frame = (event, payload) => out.writeEvent(event, payload)
     let outputIndex = 0
     const output = []
@@ -526,12 +531,12 @@ export function startGateway({ stores, hub, logger, settings, log }) {
       closeReasoning()
       closeMessage()
       if (out.capped && failure === null) {
-        failure = { message: `响应超过 ${Math.round(DEFAULT_SSE_CAP / 1024 / 1024)}MB 上限，已截断`, code: 'RESPONSE_CAP' }
+        failure = { message: `响应超过 ${Math.max(1, Math.round(capBytes / 1024))}KB 上限，已截断`, code: 'RESPONSE_CAP' }
       }
       if (out.aborted) return { ok: false, usage, error: { message: 'client disconnected', code: 'CLIENT_GONE' } }
       if (out.capped) out.allowFinalFrame()
       if (failure !== null) {
-        frame('response.failed', { type: 'response.failed', response: { id: responseId, object: 'response', status: 'failed', model, output, error: { message: String(failure.message ?? 'upstream error'), type: 'gateway_error' } } })
+        frame('response.failed', { type: 'response.failed', response: { id: responseId, object: 'response', status: 'failed', model, output, error: { message: String(failure.message ?? 'upstream error'), type: 'gateway_error', ...(failure.code ? { code: failure.code } : {}) } } })
         out.end()
         return { ok: false, usage, error: failure }
       }

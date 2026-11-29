@@ -82,6 +82,7 @@ runCombo（降级链核心）
 | `src/sse.js` | 统一 SSE 写出器（三线共用：64MB 上限 / 断开 / 背压 / 幂等收尾） | 优先级四 |
 | `src/log-file.js` | 异步 JSONL 日志（内存队列 + 批量 flush + 无丢行轮换） | 优先级六 |
 | `src/runtime-state.js` | 进程内/持久化状态边界清单 + 数据目录进程锁（多实例检测） | 优先级五 |
+| `src/single-flight.js` | 单飞（并发共享同一次执行，失败必释放 key） | 正确性 |
 | `src/store.js` | JSON 持久化（原子写 + fsync + 迁移） | |
 | `src/api.js` | 管理面 REST 路由 | |
 | `src/util.js` | mintId / clamp / createRing | |

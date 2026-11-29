@@ -21,6 +21,7 @@ import { postJson, getJson, postSse, UpstreamError, CODE } from './http.js'
 import { createNormalizer } from './normalize.js'
 import { toChatMessages, toChatTools, repairWorkbuddyBody, takePairingStats, takeVendorNeutralized, demoteSystemToUser } from './wire.js'
 import { mintId, now, clamp, sanitizeEfforts } from './util.js'
+import { createSingleFlight } from './single-flight.js'
 
 const CHAT_BASE = { cn: 'https://copilot.tencent.com', global: 'https://www.workbuddy.ai' }
 const BILLING_BASE = { cn: 'https://www.codebuddy.cn', global: 'https://www.workbuddy.ai' }
@@ -158,6 +159,18 @@ function nearestEffort(requested, supported) {
   return ceiling.length > 0 ? ceiling[ceiling.length - 1] : supported[0]
 }
 
+/**
+ * 非官方上游错误码 → 语义判定。
+ *
+ * WorkBuddy / CodeBuddy 的 `{code,msg,data}` 信封**没有公开文档**，这些码都是从
+ * 实际响应里反推的（见 docs/PROTOCOL-MATRIX.md 的「非官方契约」小节）。把它
+ * 导出是为了让 test/run.mjs 能钉住**每一个已知码的判定**——码值或判定漂移时
+ * 测试直接红，而不是等到线上表现成「莫名不轮转」。
+ */
+export function classifyUpstream(status, envelope, message) {
+  return classify(status, envelope, message)
+}
+
 function classify(status, envelope, message) {
   const code = typeof envelope?.code === 'number' ? envelope.code : undefined
   const text = String(message ?? envelope?.msg ?? '')
@@ -263,7 +276,9 @@ function billingHeaders(account) {
 
 export function createWorkbuddyRuntime({ stores, log, warn, onAccountsChanged }) {
   const logins = new Map()
-  const refreshing = new Map()
+  const refreshFlights = createSingleFlight({
+    onJoin: key => log?.(`credit-hub: workbuddy 账号 ${key} 已在刷新中，本次复用同一请求（反重放）`),
+  })
   const modelCache = new Map()
   // 11102（模型被后端拒绝）负缓存：`<realm>/<modelId>` → 隐藏截止时间
   const modelBlockUntil = new Map()
@@ -390,36 +405,31 @@ export function createWorkbuddyRuntime({ stores, log, warn, onAccountsChanged })
   }
 
   // ── refresh（单飞——refreshToken 反重放） ─────────────────────────────────
+  // refreshToken 上游反重放：同账号并发的第二发会让整条链作废（12153）。
+  // 单飞实现抽到 src/single-flight.js：失败/抛错都会清理 key，不会把账号
+  // 永久卡在「刷新中」。并发调用共享同一次上游请求与同一份结果。
   function refreshAccount(account) {
-    const inflight = refreshing.get(account.id)
-    if (inflight) return inflight
-    const job = (async () => {
+    return refreshFlights.run(account.id, async () => {
       const base = CHAT_BASE[account.realm]
-      try {
-        const body = await postJson(`${base}/v2/plugin/auth/token/refresh`, { headers: refreshHeaders(account), body: undefined })
-        if (body?.code !== 0 || !body?.data?.accessToken) {
-          const verdict = classify(200, body, body?.msg)
-          if (verdict === 'session-dead' || verdict === 'account-fault') {
-            account.state = 'dead'
-            account.reason = body?.msg ?? 'refresh rejected'
-            warn?.(`credit-hub: workbuddy ${account.label} refresh rejected — 重新登录该账号`)
-          }
-          return false
+      const body = await postJson(`${base}/v2/plugin/auth/token/refresh`, { headers: refreshHeaders(account), body: undefined })
+      if (body?.code !== 0 || !body?.data?.accessToken) {
+        const verdict = classify(200, body, body?.msg)
+        if (verdict === 'session-dead' || verdict === 'account-fault') {
+          account.state = 'dead'
+          account.reason = body?.msg ?? 'refresh rejected'
+          warn?.(`credit-hub: workbuddy ${account.label} refresh rejected — 重新登录该账号`)
         }
-        account.auth = {
-          accessToken: body.data.accessToken,
-          refreshToken: body.data.refreshToken ?? account.auth.refreshToken,
-          expiresAt: now() + Number(body.data.expiresIn ?? 5184000) * 1000,
-          domain: body.data.domain ?? account.auth.domain,
-        }
-        writeAccounts(readAccounts())
-        return true
-      } finally {
-        refreshing.delete(account.id)
+        return false
       }
-    })()
-    refreshing.set(account.id, job)
-    return job
+      account.auth = {
+        accessToken: body.data.accessToken,
+        refreshToken: body.data.refreshToken ?? account.auth.refreshToken,
+        expiresAt: now() + Number(body.data.expiresIn ?? 5184000) * 1000,
+        domain: body.data.domain ?? account.auth.domain,
+      }
+      writeAccounts(readAccounts())
+      return true
+    })
   }
 
   async function ensureFresh(account) {

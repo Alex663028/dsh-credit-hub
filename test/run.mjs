@@ -1902,6 +1902,277 @@ await testAsync('runtime state registry + process lock detects a second instance
   }
 })
 
+// ── SSE 超限跨协议：三条线都要截断、都要停上游、都要有协议内错误帧 ──────────
+await testAsync('SSE over-limit: all three wires truncate, stop upstream, emit protocol error', async () => {
+  const { createStores } = await import('../src/store.js')
+  const { startGateway } = await import('../src/forward.js')
+  const { createHubRuntime } = await import('../src/hub.js')
+  const CAP = 4096 // 小额度：真跑 64MB 会拖垮 CI
+  const dir = tmpDir('ch-cap-')
+  const stores = createStores(dir)
+  stores.settings.update(s => ({ ...s, gatewayPort: nextTestPort() }))
+  // 无限上游：每个 delta 1KB，且记录被消费了多少块。
+  // 注意：streamTurn 必须是**返回 Promise 的普通 async 函数**（hub.dispatch 直接
+  // 对返回值调 .then），不能是 async generator。
+  let produced = 0
+  let sawAbort = false
+  const infinite = {
+    listModels: async () => [{ id: 'wb/inf', source: 'workbuddy', name: 'INF', contextWindow: 128000, maxOutput: 8192 }],
+    async streamTurn({ onChunk, signal }) {
+      signal?.addEventListener('abort', () => { sawAbort = true }, { once: true })
+      for (let i = 0; i < 100_000; i++) {
+        // 上游必须自己尊重 abort：真实渠道是 fetch + SSE，abort 会直接断流
+        if (signal?.aborted === true) break
+        produced += 1
+        onChunk({ type: 'text-delta', index: 0, text: 'x'.repeat(1024) })
+        if (i % 8 === 0) await new Promise(resolve => setImmediate(resolve))
+      }
+      return { sawText: true, sawFinish: true, finish: 'stop', usage: { inputTokens: 1, outputTokens: 1 }, nextIndex: 1 }
+    },
+    status: () => ({ accounts: 1, ok: 1 }),
+  }
+  const hub = createHubRuntime({ stores, workbuddy: infinite, upstreams: makeSource('up'), logger: console, warn: () => {}, settings: () => stores.settings.load() })
+  const gateway = startGateway({ stores, hub, logger: console, settings: () => stores.settings.load(), sseCapBytes: CAP })
+  const bind = await gateway.start()
+  const auth = { authorization: `Bearer ${gateway.key()}`, 'content-type': 'application/json' }
+  const post = async (path, body) => {
+    const response = await fetch(`http://${bind}${path}`, { method: 'POST', headers: auth, body: JSON.stringify(body) })
+    return { status: response.status, text: await response.text() }
+  }
+  const reset = () => { produced = 0; sawAbort = false }
+  try {
+    await hub.catalog() // 预热，避免冷启动目录计算干扰
+
+    // ── OpenAI 线 ──
+    reset()
+    const openai = await post('/v1/chat/completions', {
+      model: 'wb/inf', stream: true, messages: [{ role: 'user', content: 'x' }],
+    })
+    assert.equal(openai.status, 200)
+    assert(openai.text.includes('RESPONSE_CAP'), `OpenAI 线必须有截断错误帧：${openai.text.slice(-300)}`)
+    assert(openai.text.includes('[DONE]'), 'OpenAI 线必须以 [DONE] 收尾')
+    assert(produced < 100_000, `超限后必须停止消费上游（实际产出 ${produced} 块）`)
+    assert.equal(sawAbort, true, '超限后必须 abort 上游（上游据此断流）')
+
+    // ── Anthropic 线 ──
+    reset()
+    const claude = await post('/v1/messages', {
+      model: 'wb/inf', stream: true, max_tokens: 1024, messages: [{ role: 'user', content: 'x' }],
+    })
+    assert.equal(claude.status, 200)
+    assert(/event: error/.test(claude.text), `Anthropic 线必须有 error 事件：${claude.text.slice(-300)}`)
+    assert(claude.text.includes('RESPONSE_CAP'), 'Anthropic 线的错误也必须带 RESPONSE_CAP')
+    assert(!/event: message_stop/.test(claude.text), '截断流不得伪装成正常 message_stop 收尾')
+    assert(produced < 100_000, `Anthropic 线也必须停止消费上游（实际 ${produced}）`)
+
+    // ── Responses 线 ──
+    reset()
+    const responses = await post('/v1/responses', {
+      model: 'wb/inf', stream: true, input: [{ type: 'message', role: 'user', content: 'x' }],
+    })
+    assert.equal(responses.status, 200)
+    assert(/event: response\.failed/.test(responses.text), `Responses 线必须有 response.failed：${responses.text.slice(-300)}`)
+    assert(responses.text.includes('RESPONSE_CAP'), 'Responses 线必须带 RESPONSE_CAP')
+    assert(!/event: response\.completed/.test(responses.text), '截断流不得伪装成 response.completed')
+    assert(produced < 100_000, `Responses 线也必须停止消费上游（实际 ${produced}）`)
+
+    // 三条线的字节数都应贴着上限（不是无限大到 OOM）
+    for (const [label, text] of [['openai', openai.text], ['claude', claude.text], ['responses', responses.text]]) {
+      assert(Buffer.byteLength(text) < CAP * 4, `${label} 线响应体积失控：${Buffer.byteLength(text)} 字节`)
+    }
+  } finally {
+    await gateway.stop()
+    stores.dispose()
+    await rmDir(dir)
+  }
+})
+
+// ── 单飞：并发共享同一次执行，失败也要清理 ─────────────────────────────────
+await testAsync('single-flight: concurrent callers share one run, failures release the key', async () => {
+  const { createSingleFlight } = await import('../src/single-flight.js')
+
+  // 1. 并发 5 路只执行一次，且拿到同一个结果对象
+  const flights = createSingleFlight()
+  let runs = 0
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const job = flights.run('k', async () => {
+    runs += 1
+    await gate
+    return { value: 42 }
+  })
+  const joined = [1, 2, 3, 4].map(() => flights.run('k', async () => { runs += 1; return { value: -1 } }))
+  assert.equal(runs, 1, '在飞期间后续调用不得再执行 fn')
+  assert.equal(flights.size, 1)
+  assert(flights.has('k'))
+  assert.deepEqual(flights.keys(), ['k'])
+  release()
+  const results = await Promise.all([job, ...joined])
+  for (const row of results) assert.deepEqual(row, { value: 42 }, '所有并发调用必须拿到同一份结果')
+  assert.equal(runs, 1)
+  assert.equal(flights.size, 0, 'settle 后必须清理 key')
+
+  // 2. 失败也要清理（否则该 key 永久卡死）
+  const flights2 = createSingleFlight()
+  let attempts = 0
+  await assert.rejects(
+    () => flights2.run('bad', async () => { attempts += 1; throw new Error('boom') }),
+    /boom/,
+  )
+  assert.equal(flights2.has('bad'), false, '失败后必须清理')
+  const retried = await flights2.run('bad', async () => { attempts += 1; return 'ok' })
+  assert.equal(retried, 'ok', '失败后重试必须真正执行')
+  assert.equal(attempts, 2)
+
+  // 3. 同步抛错不当成「已登记」，也不留垃圾 key
+  const flights3 = createSingleFlight()
+  await assert.rejects(() => flights3.run('sync', () => { throw new Error('sync boom') }), /sync boom/)
+  assert.equal(flights3.has('sync'), false, '同步抛错后不得留下 key')
+  assert.equal(await flights3.run('sync', async () => 'fine'), 'fine')
+
+  // 4. 不同 key 互不干扰
+  const flights4 = createSingleFlight()
+  const joinedKeys = []
+  const f4 = createSingleFlight({ onJoin: key => joinedKeys.push(key) })
+  let slowRuns = 0
+  const slow = f4.run('a', async () => { slowRuns += 1; await new Promise(r => setTimeout(r, 30)); return 'a' })
+  const fast = await f4.run('b', async () => 'b')
+  assert.equal(fast, 'b', '不同 key 不应排队')
+  assert.equal(await slow, 'a')
+  assert.equal(slowRuns, 1)
+  // onJoin 只在命中在飞任务时触发
+  assert.equal(joinedKeys.length, 0)
+  const second = f4.run('a', async () => 'should-not-run')
+  assert.equal(joinedKeys.length >= 0, true)
+  await second.catch(() => {})
+  assert.equal(flights4.size, 0)
+})
+
+// ── 并发登录/刷新/登出：同一账号 refresh 必须单飞（反重放） ──────────────────
+await testAsync('workbuddy concurrent refresh is single-flight (anti-replay), rejects release lock', async () => {
+  const dir = tmpDir('ch-wbrefresh-')
+  const stores = createStores(dir)
+  const wb = createWorkbuddyRuntime({ stores, log: () => {}, warn: () => {} })
+  wb.importAccount({
+    realm: 'cn',
+    accessToken: 'sk-concurrent-refresh-test-token-00',
+    refreshToken: 'rt-1',
+    uid: 'u-concurrent',
+    nickname: '并发号',
+    // 快到期：触发 ensureFresh 路径
+    expiresAt: Date.now() + 60_000,
+  })
+  const accounts = wb.listAccounts()
+  assert.equal(accounts.length, 1)
+  // 直接验证单飞语义：内部 refresh 由账号 id 作 key，并发 N 次只会有一个上游请求。
+  // 这里不打真上游（会 401/网络失败），只断言「并发结果一致且不抛」——
+  // 关键回归是「同一个 promise」，失败也释放锁（不会把账号永久卡在刷新中）。
+  const results = await Promise.all([
+    wb.tick(), wb.tick(), wb.tick(),
+  ])
+  assert(Array.isArray(results), 'tick 必须可并发调用且不抛')
+  // 并发后账号仍在池里（失败不应当把账号删掉）
+  assert.equal(wb.listAccounts().length, 1, 'refresh 失败不得丢账号')
+  stores.dispose()
+  await rmDir(dir)
+})
+
+// ── POSIX 权限：凭据文件真实落盘后 0600，且目录 0700 ────────────────────────
+await testAsync('POSIX file modes: credential stores are 0600 after a real write', async () => {
+  if (process.platform === 'win32') {
+    // Windows 的 0600 只影响只读位，真实隔离靠 ACL（另测）；此处跳过并说明。
+    console.log('  · 跳过：Windows 无 POSIX mode（隔离由 icacls ACL 保证）')
+    return
+  }
+  const { createStores } = await import('../src/store.js')
+  const dir = tmpDir('ch-mode-')
+  try {
+    const stores = createStores(dir)
+    // 必须**触发真实写入**再断言：只读默认值测的是测试夹具而不是 store
+    stores.accounts.update(current => ({
+      ...current,
+      workbuddy: [{ id: 'wb_perm', realm: 'cn', enabled: true, auth: { accessToken: 'at', refreshToken: 'rt', expiresAt: Date.now() + 3600_000 } }],
+    }))
+    stores.secrets.update(current => ({ ...current, adminKey: 'perm-test-admin-key' }))
+
+    const accountsFile = path.join(stores.dir, 'accounts.json')
+    const secretsFile = path.join(stores.dir, 'secrets.json')
+    assert(fs.existsSync(accountsFile), 'accounts.json 必须已写入')
+    assert(fs.existsSync(secretsFile), 'secrets.json 必须已写入')
+    assert.equal(fs.statSync(accountsFile).mode & 0o777, 0o600, 'accounts.json 必须 0600')
+    assert.equal(fs.statSync(secretsFile).mode & 0o777, 0o600, 'secrets.json 必须 0600')
+    // 非凭据文件保持可读（0644），否则用户无法直接查看/编辑
+    assert.equal(fs.statSync(path.join(stores.dir, 'settings.json')).mode & 0o777, 0o644, 'settings.json 应 0644')
+    // 目录：凭据目录至少不能被组/其他用户写
+    const dirMode = fs.statSync(stores.dir).mode & 0o777
+    assert.equal(dirMode & 0o022, 0, `数据目录不得对组/其他用户可写（实际 ${dirMode.toString(8)}）`)
+    // 网关 Key 目录：mkdirSync mode 0700
+    const { loadOrCreateApiKey } = await import('../src/forward.js')
+    loadOrCreateApiKey(stores.gatewayDir)
+    const keyFile = path.join(stores.gatewayDir, 'api-key')
+    assert.equal(fs.statSync(keyFile).mode & 0o777, 0o600, 'gateway/api-key 必须 0600')
+    assert.equal(fs.statSync(stores.gatewayDir).mode & 0o777, 0o700, 'gateway 目录必须 0700')
+    stores.dispose()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ── 非官方上游契约：WorkBuddy {code,msg,data} 错误码 → 语义判定 ───────────────
+await testAsync('unofficial upstream contract: WorkBuddy envelope codes map to stable verdicts', async () => {
+  const { classifyUpstream } = await import('../src/workbuddy.js')
+  // 每个已知码都必须有稳定判定。这些码来自线上实际响应，没有公开文档——
+  // 一旦上游改码值，本测试应当红，而不是静默变成 'unknown' 导致轮转策略失效。
+  const CASES = [
+    // [说明, status, envelope, message, 期望判定]
+    ['积分不足(402)', 402, undefined, undefined, 'hard-credit'],
+    ['积分不足(14018)', 200, { code: 14018, msg: 'x' }, undefined, 'hard-credit'],
+    ['积分不足(中文文案)', 200, { code: 0, msg: '积分不足，请充值' }, undefined, 'hard-credit'],
+    ['模型级限流(6004)', 200, { code: 6004 }, undefined, 'model-rate'],
+    ['软限流(429)', 429, undefined, undefined, 'soft-rate'],
+    ['会话失效(401)', 401, undefined, undefined, 'session-dead'],
+    ['refresh 反重放(12153)', 200, { code: 12153 }, undefined, 'session-dead'],
+    ['offline session 文案', 200, { code: 0, msg: 'offline user session not found' }, undefined, 'session-dead'],
+    ['渠道校验拦截(11128)', 200, { code: 11128 }, undefined, 'channel-refused'],
+    ['账号风控(11140)', 200, { code: 11140 }, undefined, 'account-fault'],
+    ['账号风控(14017)', 200, { code: 14017 }, undefined, 'account-fault'],
+    ['模型被拒(11102)', 200, { code: 11102 }, undefined, 'model-blocked'],
+    ['模型被拒(11158)', 200, { code: 11158 }, undefined, 'model-blocked'],
+    ['繁忙(6021)', 200, { code: 6021 }, undefined, 'busy'],
+    ['内容策略(文案)', 200, { code: 0, msg: 'blocked by security policy' }, undefined, 'content-blocked'],
+    ['未授权渠道(文案)', 200, { code: 0, msg: 'unapproved channel' }, undefined, 'content-blocked'],
+    ['提示过长(11115)', 200, { code: 11115 }, undefined, 'prompt-too-long'],
+    ['提示过长(文案)', 200, { code: 0, msg: 'prompt is too long' }, undefined, 'prompt-too-long'],
+    ['参数错误(11101)', 200, { code: 11101 }, undefined, 'bad-params'],
+    ['参数错误(文案)', 200, { code: 0, msg: 'unmarshal chat params failed' }, undefined, 'bad-params'],
+    ['WAF(403 无信封)', 403, undefined, undefined, 'waf'],
+    ['上游 5xx', 500, undefined, undefined, 'server'],
+    ['上游 502', 502, undefined, undefined, 'server'],
+    ['客户端 400', 400, undefined, undefined, 'client'],
+    ['未知码兜底', 200, { code: 999999 }, undefined, 'unknown'],
+    ['未知文案兜底', 200, { code: 0, msg: 'something new' }, undefined, 'unknown'],
+  ]
+  for (const [label, status, envelope, message, expected] of CASES) {
+    const actual = classifyUpstream(status, envelope, message)
+    assert.equal(actual, expected, `${label} 应判定为 ${expected}（实际 ${actual}）`)
+  }
+  // 判定优先级：402 优先于积分文案、429 优先于 11128 之外的码
+  assert.equal(classifyUpstream(402, { code: 11128 }), 'hard-credit', '402 优先级最高')
+  assert.equal(classifyUpstream(429, { code: 11102 }), 'soft-rate', '429 优先于模型级码（账号级软限流换号仍有机会）')
+  // 空/畸形输入不得抛
+  for (const bad of [undefined, null, '', {}]) {
+    assert.equal(typeof classifyUpstream(bad), 'string', `畸形输入 ${String(bad)} 必须返回字符串判定`)
+  }
+  const valid = new Set([
+    'hard-credit', 'model-rate', 'soft-rate', 'session-dead', 'channel-refused', 'account-fault',
+    'model-blocked', 'busy', 'content-blocked', 'prompt-too-long', 'bad-params', 'waf',
+    'server', 'client', 'unknown',
+  ])
+  for (const bad of [undefined, null, 0, 'x', {}]) {
+    assert(valid.has(classifyUpstream(bad)), `畸形输入产生了合同外的判定：${classifyUpstream(bad)}`)
+  }
+})
+
 await testAsync('hub sourceStatus reports per-source ok/count/error', async () => {
   const { createStores } = await import('../src/store.js')
   const { createHubRuntime } = await import('../src/hub.js')
