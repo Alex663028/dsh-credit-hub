@@ -174,5 +174,29 @@ test('apply() is idempotent — second call does not re-register', () => {
   assert.equal(count, afterFirst, 'repeat apply() must not register again')
 })
 
+test('client.js is byte-identical to its client/ fragments (no hand-edited bundle)', () => {
+  // client.js 不再手写：源码按页面拆在 client/NN-*.js，由 tools/build-client.mjs
+  // 原样拼接。直接改 client.js 会在下次构建时被覆盖，且 diff 会落在产物上而
+  // 不是片段——本断言把这个问题暴露在 CI 里。
+  const partDir = path.join(here, '..', 'client')
+  assert.ok(fs.existsSync(partDir), 'client/ 片段目录必须存在')
+  const parts = fs.readdirSync(partDir)
+    .filter(name => name.endsWith('.js') && !name.startsWith('_'))
+    .sort()
+  assert.ok(parts.length >= 8, `片段数量过少（${parts.length}）——拆分已退化回单文件？`)
+  const assembled = parts.map(name => fs.readFileSync(path.join(partDir, name), 'utf8')).join('')
+  assert.equal(
+    assembled,
+    source,
+    `client.js 与 ${parts.length} 个片段拼接结果不一致。改 client/ 下的片段，再跑 node tools/build-client.mjs`,
+  )
+  // 每个片段都必须真的贡献内容，不能是空壳
+  for (const name of parts) {
+    const text = fs.readFileSync(path.join(partDir, name), 'utf8')
+    assert.ok(text.trim().length > 100, `片段 ${name} 内容过少（${text.trim().length} 字符）`)
+  }
+  console.log(`  · ${parts.length} 片段 → ${source.length} 字节，与产物一致`)
+})
+
 console.log(failures === 0 ? '\nCLIENT APPLY PASS' : `\n${failures} CLIENT APPLY FAILURES`)
 process.exit(failures === 0 ? 0 : 1)

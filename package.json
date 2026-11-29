@@ -14,8 +14,10 @@
   "files": [
     "index.js",
     "client.js",
+    "client",
     "src",
     "tools/release.mjs",
+    "tools/build-client.mjs",
     "vendor/channel-pack/pack.js",
     "vendor/channel-pack/qoder-auth-wasm.wasm",
     "vendor/channel-pack/NOTICE.md",
@@ -68,7 +70,9 @@
     "test:ui": "node test/render-smoke.mjs",
     "test:client": "node test/client-apply.mjs",
     "test:release": "node test/release-check.mjs",
-    "release": "node tools/release.mjs"
+    "release": "node tools/release.mjs",
+    "build:client": "node tools/build-client.mjs",
+    "check:client": "node tools/build-client.mjs --check"
   },
   "dsh": {
     "bundle": {

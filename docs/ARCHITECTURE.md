@@ -89,7 +89,7 @@ runCombo（降级链核心）
 
 ## 关键设计决策
 
-- **为什么 client.js 不拆物理文件**：宿主 `dsh-client-modules` 只认每插件一个单文件 bundle（懒加载/combo/HMR/revision 全围绕单入口设计）。物理拆分需引入构建产物链路，待 TypeScript 迁移时一并做；当前用分区注释维护可读性。
+- **client.js 是构建产物，源码在 `client/`**：宿主 `dsh-client-modules` 只认每插件一个单文件 bundle（懒加载/combo/HMR/revision 全围绕单入口设计），所以发布产物必须是 `client.js`。但单文件维护成本高，故源码按页面拆成 `client/NN-*.js` 片段，由 `tools/build-client.mjs` **原样拼接**（不做任何转换，产物与手写单文件完全等价）。一致性由 `test/client-apply.mjs` 与 `test/release-check.mjs` 双重守护：拼接结果必须与磁盘上的 `client.js` 逐字节相同。新增页面 = 加一个片段 + 在壳里挂一行，不碰其它页面。
 - **降级链的 commit 语义**：候选在吐出第一个答案块之前失败，客户端完全无感（held 缓冲丢弃）；推理增量不算答案——"想了很久才撞墙"正是降级最值钱的场景。
 - **熔断是内存态**：不落盘。重启复位是特性不是缺陷——避免把一次抖动永久写进配置。
 - **catalog 重入闸门**：宿主 llm 注册表枚举可能经 packBridge 反向调 catalog（自激递归曾致 OOM exit 134）。in-flight 等待 2s 上限：正常并发等得到，真递归拿空清单，不死锁也不指数展开。

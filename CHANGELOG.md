@@ -76,6 +76,20 @@
 - `tools/bisect-11128.mjs` 改为读**显式传入**的完整请求体文件（诊断落盘已不含正文），
   并会列出已有结构指纹帮助比对维度。
 
+### 可维护性
+- 🔴 **`client.js` 拆分为源码片段 + 构建产物**。宿主 `dsh-client-modules` 要求每插件
+  只有一个 `exports["./client"]` 入口（懒加载/combo/HMR/revision 全围绕单入口设计），
+  所以产物必须是单文件；但 1730 行单文件改一个页面要满文件找位置、diff 噪声大、
+  多人改不同页面必冲突。现在：
+  - 源码按页面拆成 `client/00-register-header.js` … `client/14-slot-register.js`
+    共 15 个片段（i18n / atoms / RPC / 各页面 / 页面壳 / 槽位注册）；
+  - `tools/build-client.mjs` **原样拼接**（不做任何转换，产物与手写单文件完全等价，
+    不引入打包器/作用域包装/sourcemap 的新故障面）；
+  - `node tools/build-client.mjs --check` 校验一致性；`test/client-apply.mjs` 与
+    `test/release-check.mjs` 双重断言「拼接结果 == 磁盘上的 client.js」，
+    直接手改产物会在 CI 红（下次构建也会被覆盖）；
+  - `client/README.md` 记录片段顺序与「加一个新页面」的五步。
+
 ### 测试
 - **单飞抽成独立模块**（新增 `src/single-flight.js`）。`refreshToken` 上游反重放
   （同账号并发第二发会让整条链作废 12153）是**正确性要求**而非优化，但旧实现把

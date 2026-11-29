@@ -44,6 +44,23 @@ ok(`协议转换器 ${transforms.length} 个: ${transforms.map(f => path.basenam
 // ── 3. files 条目存在 ───────────────────────────────────────────────────────
 for (const entry of filesField) if (!exists(entry)) bad(`package.files 引用了不存在的路径: ${entry}`)
 
+// ── 3b. client.js 与其片段一致（产物不得手改） ──────────────────────────────
+try {
+  const partDir = at('client')
+  if (!fs.existsSync(partDir)) bad('缺 client/ 片段目录（client.js 应可重建）')
+  else {
+    const parts = fs.readdirSync(partDir).filter(name => name.endsWith('.js') && !name.startsWith('_')).sort()
+    if (parts.length < 8) bad(`client/ 片段过少（${parts.length}）`)
+    if (!filesField.includes('client')) bad('package.files 未包含 client/（片段未随包发布）')
+    const assembled = parts.map(name => fs.readFileSync(path.join(partDir, name), 'utf8')).join('')
+    const published = fs.readFileSync(at('client.js'), 'utf8')
+    if (assembled !== published) bad('client.js 与 client/ 片段不一致——改片段后跑 node tools/build-client.mjs')
+    else ok(`client.js 由 ${parts.length} 个片段拼成，与产物一致`)
+  }
+} catch (error) {
+  bad(`client 片段校验失败: ${error.message}`)
+}
+
 // ── 4. 关键发布文件 ─────────────────────────────────────────────────────────
 const REQUIRED = [
   'README.md', 'CHANGELOG.md', 'LICENSE', 'install.ps1', 'market-index.json', 'cordis.patch.yml',
