@@ -88,7 +88,15 @@ export const RUNTIME_STATE = [
     scope: 'process+persisted',
     what: '逐模型用量聚合（内存累积，5s 节流落 usage.json）',
     resetsOn: 'restart-reloads-from-disk',
-    impact: '多实例会互相覆盖 usage.json（后写者胜）',
+    impact: '多实例分片写（usage.satellite-<pid>.json），读时合并：计数相加、lastAt 取 max、样本只取主实例',
+  },
+  {
+    key: 'refreshCrossProcess',
+    module: 'src/cross-process-lock.js',
+    scope: 'filesystem',
+    what: '跨进程 refresh 互斥（文件锁 + owner token + 心跳）',
+    resetsOn: 'lockfile-stale-after-ttl',
+    impact: '同一账号的 refresh 在进程间串行；拿不到锁的实例跳过该轮（token 尚有 10min 余量）',
   },
   {
     key: 'packMountFlag',

@@ -104,6 +104,20 @@ export function apply(ctx, config = {}) {
   const otherInstance = lockResult.acquired === false ? lockResult.occupant : null
   // 数据格式迁移只跑一次：老版本的 checkinMarks 布尔键、缺失的 schemaVersion
   stores.migrate?.()
+  // 清理旧版遗留的完整请求体诊断（v0.5.0 起只落结构指纹）：这些文件含用户对话
+  // 正文，留着没有诊断价值、只有泄露风险。只在启动时删一次，不依赖「再来一次 11128」。
+  try {
+    const diagDir = path.join(stores.dir, 'diag')
+    if (fs.existsSync(diagDir)) {
+      const leftovers = fs.readdirSync(diagDir).filter(name => /^11128-body-.*\.json$/.test(name))
+      for (const name of leftovers) {
+        try { fs.rmSync(path.join(diagDir, name), { force: true }) } catch {}
+      }
+      if (leftovers.length > 0) {
+        logger?.info?.(`credit-hub: 已清理 ${leftovers.length} 份旧版完整请求体诊断（含对话正文，不再产生）`)
+      }
+    }
+  } catch {}
   // 分层配置：DEFAULTS < 宿主 config（profile patch）< settings.json。
   // settings.json 是设置页写入的**稀疏覆盖层**——首次启动不预写全量键，
   // 用户没在设置页改过的键，宿主配置面板的改动就真实生效。
@@ -113,7 +127,11 @@ export function apply(ctx, config = {}) {
   // 落盘日志：JSONL 追加写。旧版用 appendFileSync + statSync + renameSync 在
   // 事件循环上做磁盘 IO（网关热路径每请求数条），会拖慢 SSE 首字节；这里换成
   // 内存缓冲 + 异步批量 flush（队列有上限，溢出丢最旧并只告警一次）。
-  const logFile = path.join(stores.dir, 'logs.jsonl')
+  // 第二实例（satellite）写自己的分片文件，不与主实例互相覆盖。
+  const instanceId = otherInstance === null ? 'primary' : `satellite-${process.pid}`
+  const logFile = otherInstance === null
+    ? path.join(stores.dir, 'logs.jsonl')
+    : path.join(stores.dir, `logs.${instanceId}.jsonl`)
   const logSink = createLogFile({
     file: logFile,
     onError: error => logger.warn?.(`credit-hub: 运行日志写入失败（后续不再重复告警）：${error?.message ?? error}`),
@@ -187,16 +205,40 @@ export function apply(ctx, config = {}) {
   // 以 `pk/<provider>/<model>` 并入目录；请求走 ctx.llm.stream 进程内转发。
   const packBridge = createPackBridge({ logger, warn })
   packBridge.setLlm(ctx.llm)
-  // 逐模型用量：内存聚合 + 节流落盘（旧版进程重启即清零）
+  // 逐模型用量：内存聚合 + 节流落盘（旧版进程重启即清零）。
+  // 第二实例写自己的分片（usage.satellite-<pid>.json），读时与主实例合并——
+  // 计数相加、lastAt 取 max，避免双开互相覆盖（后写者胜会丢一半统计）。
   let disposed = false
-  const usageFile = path.join(stores.dir, 'usage.json')
+  const usageFile = otherInstance === null
+    ? path.join(stores.dir, 'usage.json')
+    : path.join(stores.dir, `usage.${instanceId}.json`)
   const usageStats = new Map()
+  const mergeRow = (into, row) => {
+  if (row && typeof row === 'object') {
+    const base = into ?? { ok: 0, failed: 0, skipped: 0, inputTokens: 0, outputTokens: 0, lastAt: 0 }
+    const merged = { ...base }
+    for (const key of ['ok', 'failed', 'skipped', 'inputTokens', 'outputTokens']) {
+      merged[key] = (Number(base[key]) || 0) + (Number(row[key]) || 0)
+    }
+    merged.lastAt = Math.max(Number(base.lastAt) || 0, Number(row.lastAt) || 0)
+    // 样本只保留主实例的（避免两个实例的样本混在一起污染分位数）
+    if (Array.isArray(base.ttfbSamples)) merged.ttfbSamples = base.ttfbSamples
+    if (Array.isArray(base.totalSamples)) merged.totalSamples = base.totalSamples
+    return merged
+  }
+  return into
+}
   try {
-    const saved = JSON.parse(fs.readFileSync(usageFile, 'utf8'))
-    for (const [model, row] of Object.entries(saved?.models ?? {})) {
-      if (row && typeof row === 'object') {
-        usageStats.set(model, { ok: 0, failed: 0, skipped: 0, inputTokens: 0, outputTokens: 0, lastAt: 0, ...row })
-      }
+    const usageFiles = otherInstance === null
+      ? [usageFile]
+      : [usageFile, ...fs.readdirSync(stores.dir).filter(name => /^usage\..*\.json$/.test(name)).map(name => path.join(stores.dir, name))]
+    for (const file of usageFiles) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+        for (const [model, row] of Object.entries(saved?.models ?? {})) {
+          usageStats.set(model, mergeRow(usageStats.get(model), row))
+        }
+      } catch {}
     }
   } catch {}
   let usageFlushTimer = null

@@ -11,6 +11,8 @@ import assert from 'node:assert'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+const here = path.dirname(fileURLToPath(import.meta.url))
 import { createNormalizer } from '../src/normalize.js'
 import { toChatMessages, toClaudeMessages, toChatTools, repairWorkbuddyBody, repairToolPairing, sanitizeWorkbuddySystemText } from '../src/wire.js'
 import { sanitizeEfforts, finiteOr } from '../src/util.js'
@@ -2175,6 +2177,158 @@ await testAsync('unofficial upstream contract: WorkBuddy envelope codes map to s
   ])
   for (const bad of [undefined, null, 0, 'x', {}]) {
     assert(valid.has(classifyUpstream(bad)), `畸形输入产生了合同外的判定：${classifyUpstream(bad)}`)
+  }
+})
+
+// ── 跨进程互斥：文件锁 + owner token（refresh 反重放的进程间防线） ────────────
+await testAsync('cross-process lock: serializes across processes, steals stale locks, releases only own', async () => {
+  const { createCrossProcessLock } = await import('../src/cross-process-lock.js')
+  const dir = tmpDir('ch-xproc-')
+  try {
+    // 1. 拿到锁：文件落盘，owner 信息完整
+    const lock = createCrossProcessLock({ dir, ttlMs: 1000 })
+    const got = await lock.acquire('acct-1')
+    assert.equal(got.acquired, true, '首个持有者必须拿到锁')
+    const lockFile = lock.fileFor('acct-1')
+    assert(fs.existsSync(lockFile), '锁文件必须落盘')
+    const onDisk = JSON.parse(fs.readFileSync(lockFile, 'utf8'))
+    assert.equal(onDisk.pid, process.pid)
+    assert.equal(typeof onDisk.token, 'string')
+    assert.equal(lock.holder('acct-1')?.pid, process.pid, '自己持有的锁可被查询')
+
+    // 2. 同一进程内再次 acquire 同一 key：视为自己持有（不误判他人）
+    const again = await lock.acquire('acct-1', { waitMs: 200 })
+    assert.equal(again.acquired, true, '同进程同 key 再次 acquire 应成功（token 相同）')
+    lock.release('acct-1') // 释放，避免心跳定时器在后续用例里覆盖伪造的锁文件
+
+    // 3. 模拟另一进程持有（伪造存活 pid + 有效心跳）：必须拿不到
+    const alivePid = process.ppid > 0 ? process.ppid : 1
+    fs.writeFileSync(lockFile, JSON.stringify({ token: 'other-token', pid: alivePid, host: 'h', acquiredAt: Date.now(), heartbeatAt: Date.now() }))
+    const lock2 = createCrossProcessLock({ dir, ttlMs: 60_000 })
+    assert.notEqual(lock2.holder('acct-1'), null, '存活 pid 的锁必须被识别为占用')
+    const denied = await lock2.acquire('acct-1', { waitMs: 300 })
+    assert.equal(denied.acquired, false, '他人持有的锁不得抢占')
+    assert.equal(denied.owner?.pid, alivePid)
+    assert.equal(denied.reason, 'held-by-other')
+
+    // 4. 过期 / 死进程：锁可被接管
+    const staleFile = path.join(dir, 'xproc-acct-stale.lock')
+    fs.writeFileSync(staleFile, JSON.stringify({ token: 'dead', pid: 999_999_999, host: 'h', acquiredAt: 0, heartbeatAt: 0 }))
+    const lock3 = createCrossProcessLock({ dir, ttlMs: 500 })
+    assert.equal(lock3.holder('acct-stale'), null, '死进程的锁必须视为可用')
+    const stolen = await lock3.acquire('acct-stale')
+    assert.equal(stolen.acquired, true, '死进程的锁必须能被接管')
+
+    // 5. release 只删自己的锁（不得误删他人）
+    lock2.release('acct-1') // 从未持有 → 不得删除他人文件
+    assert(fs.existsSync(lockFile), '未持锁实例 release 不得删除他人锁')
+    lock3.release('acct-stale')
+    assert.equal(fs.existsSync(staleFile), false, '持锁者 release 必须删除自己的锁')
+
+    // 6. withLock：拿到锁执行 fn；拿不到返回 skipped（不抛）
+    const { withLock } = await import('../src/cross-process-lock.js')
+    const lock4 = createCrossProcessLock({ dir, ttlMs: 60_000 })
+    const ran = []
+    const r1 = await withLock(lock4, 'k1', async () => { ran.push('executed'); return 7 })
+    assert.deepEqual(r1, { skipped: false, value: 7 })
+    assert.deepEqual(ran, ['executed'])
+    // 他人持有 → skipped
+    const lock5 = createCrossProcessLock({ dir, ttlMs: 60_000 })
+    await lock5.acquire('k2')
+    const lock6 = createCrossProcessLock({ dir, ttlMs: 60_000 })
+    const r2 = await withLock(lock6, 'k2', async () => { ran.push('should-not'); return 1 })
+    assert.equal(r2.skipped, true, '他人持锁时必须跳过而不是执行')
+    assert(!ran.includes('should-not'), '跳过时不得执行 fn')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ── 网关端口被另一实例占用：明确 blockedReason，不当崩溃 ─────────────────────
+await testAsync('gateway blockedReason: EADDRINUSE is reported clearly, not as a crash', async () => {
+  const { createStores } = await import('../src/store.js')
+  const { startGateway } = await import('../src/forward.js')
+  const { createHubRuntime } = await import('../src/hub.js')
+  const dir = tmpDir('ch-blocked-')
+  const stores = createStores(dir)
+  const port = nextTestPort()
+  stores.settings.update(s => ({ ...s, gatewayPort: port }))
+  const hub = createHubRuntime({ stores, workbuddy: makeSource('wb'), upstreams: makeSource('up'), logger: console, warn: () => {}, settings: () => stores.settings.load() })
+  const gateway = startGateway({ stores, hub, logger: console, settings: () => stores.settings.load() })
+  const bind = await gateway.start()
+  assert(gateway.running, '首实例必须正常监听')
+  assert.equal(gateway.blockedReason(), null, '正常时 blockedReason 必须为 null')
+
+  // 第二个实例抢同一端口：必须 blockedReason 明确、不得抛、不得 running
+  const stores2 = createStores(dir)
+  stores2.settings.update(s => ({ ...s, gatewayPort: port }))
+  const hub2 = createHubRuntime({ stores: stores2, workbuddy: makeSource('wb'), upstreams: makeSource('up'), logger: console, warn: () => {}, settings: () => stores2.settings.load() })
+  const gateway2 = startGateway({ stores: stores2, hub: hub2, logger: console, settings: () => stores2.settings.load() })
+  await gateway2.start().catch(() => {})
+  const reason = gateway2.blockedReason()
+  assert(typeof reason === 'string' && reason.includes(String(port)), `第二实例必须给出明确占用原因（实际：${reason}）`)
+  assert.equal(gateway2.running, false, '端口被占用时不得 running')
+  // 主实例不受影响
+  assert(gateway.running, '主实例必须不受影响')
+
+  await gateway.stop()
+  await gateway2.stop()
+  stores.dispose()
+  stores2.dispose()
+  await rmDir(dir)
+})
+
+// ── bisect 载荷解析：目录/env 约定/mtime 排序 ─────────────────────────────────
+await testAsync('bisect tool resolves a payload from dir arg, env dir, or legacy', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const dir = tmpDir('ch-bisect-')
+  try {
+    // 文件名故意让「旧」的排在字典序最后，验证按 **mtime** 而不是文件名取最新
+    fs.writeFileSync(path.join(dir, 'zzz-oldest.json'), JSON.stringify({ model: 'm-old', messages: [] }))
+    await new Promise(r => setTimeout(r, 30))
+    fs.writeFileSync(path.join(dir, 'aaa-newest.json'), JSON.stringify({ model: 'm-new', messages: [] }))
+    const pick = args => {
+      try {
+        return execFileSync(process.execPath, [at('tools/bisect-11128.mjs'), ...args], {
+          cwd: rootOf(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+          env: { ...process.env, DSH_HOME: dir }, timeout: 15_000,
+        })
+      } catch (error) {
+        // 载荷解析成功但后续探测请求失败（网关没起）时，stdout 里仍有「载荷:」行
+        return String(error?.stdout ?? '')
+      }
+    }
+    const at = rel => path.join(rootOf(), rel)
+    const rootOf = () => path.resolve(here, '..')
+    // 1. 目录参数 → 取 mtime 最新的（不是字典序最后的 zzz-oldest）
+    const out1 = pick([dir])
+    assert(out1.includes('aaa-newest.json'), `目录参数必须取最新载荷（实际输出：${out1.split('\n')[0]}）`)
+    assert(!out1.includes('zzz-oldest.json'), '不得按文件名字典序取到最旧的')
+    // 2. 环境变量约定目录（不带参数）
+    const out2 = execFileSync(process.execPath, [at('tools/bisect-11128.mjs')], {
+      cwd: rootOf(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, DSH_HOME: dir, CREDIT_HUB_BISECT_PAYLOAD_DIR: dir }, timeout: 15_000,
+    })
+    assert(out2.includes('aaa-newest.json'), `env 约定目录必须取到最新载荷（实际：${out2.split('\n')[0]}）`)
+    // 3. 路径不存在 → 给出用法而不是 ENOENT 堆栈
+    const out3 = pick([path.join(dir, 'no-such.json')])
+    assert.equal(out3, '', '不存在的载荷必须静默失败（退出码非 0）')
+    // 4. 既无载荷也无指纹 → 明确指引（走 stderr，退出码非 0）
+    const emptyDir = tmpDir('ch-bisect-empty-')
+    try {
+      let guidance = ''
+      try {
+        execFileSync(process.execPath, [at('tools/bisect-11128.mjs')], {
+          cwd: rootOf(), encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'],
+          env: { ...process.env, DSH_HOME: emptyDir }, timeout: 15_000,
+        })
+      } catch (error) { guidance = String(error?.stderr ?? '') }
+      assert(guidance.includes('payload.json') || guidance.includes('用法'), `无载荷时必须给用法指引（实际：${guidance.slice(0, 120)}）`)
+    } finally {
+      fs.rmSync(emptyDir, { recursive: true, force: true })
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 

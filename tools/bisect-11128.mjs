@@ -18,11 +18,58 @@ import os from 'node:os'
 const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
 const diagDir = path.join(home, 'credit-hub', 'diag')
 const keyFile = path.join(home, 'credit-hub', 'gateway', 'api-key')
-const apiKey = fs.readFileSync(keyFile, 'utf8').trim()
 const endpoint = 'http://127.0.0.1:8330/v1/chat/completions'
+// Key 懒读：载荷解析/用法指引不该因为「还没起网关」就崩（真发请求时才需要）
+const apiKey = () => {
+  try { return fs.readFileSync(keyFile, 'utf8').trim() } catch { return '' }
+}
 
 const argPath = process.argv[2]
-let file = argPath
+const payloadDir = process.env.CREDIT_HUB_BISECT_PAYLOAD_DIR
+/** 目录里的最新载荷：按 mtime 排序（文件名顺序不等于修改顺序）。 */
+const newestInDir = dir => {
+  try {
+    const entries = fs.readdirSync(dir)
+      .filter(name => name.endsWith('.json'))
+      .map(name => {
+        const full = path.join(dir, name)
+        try { return { name, full, mtime: fs.statSync(full).mtimeMs } } catch { return null }
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.mtime - b.mtime)
+    return entries.length > 0 ? entries.at(-1) : null
+  } catch { return null }
+}
+let file = null
+if (argPath && !fs.existsSync(argPath)) {
+  // 路径不存在：直接给用法，不抛 ENOENT 堆栈
+  const shapes = fs.existsSync(diagDir) ? fs.readdirSync(diagDir).filter(name => /^11128-.*\.json$/.test(name)) : []
+  console.error(`找不到载荷文件：${argPath}`)
+  console.error('用法：node tools/bisect-11128.mjs <payload.json> | <payload-dir>')
+  console.error('  或设置 CREDIT_HUB_BISECT_PAYLOAD_DIR=<dir> 后不带参数运行')
+  if (shapes.length > 0) {
+    console.error(`\n已有的结构指纹（只含形状，不含正文，可用于比对维度）：`)
+    for (const name of shapes.sort()) {
+      try {
+        const shape = JSON.parse(fs.readFileSync(path.join(diagDir, name), 'utf8'))
+        console.error(`  ${name}: roles=${JSON.stringify(shape.roles)} tools=${shape.tools?.count ?? 0} max_tokens=${shape.max_tokens}`)
+      } catch { console.error(`  ${name}: (读取失败)`) }
+    }
+  }
+  process.exit(1)
+}
+if (argPath && fs.statSync(argPath).isDirectory()) {
+  // argv 传的是目录：取目录里最新的 .json（按 mtime，不是文件名）
+  const picked = newestInDir(argPath)
+  if (picked) file = picked.full
+} else if (argPath) {
+  file = argPath
+}
+if (!file && payloadDir) {
+  // 约定目录：操作者把导出/截获的完整请求体放这里，工具自动取最新的
+  const picked = newestInDir(payloadDir)
+  if (picked) file = picked.full
+}
 if (!file) {
   const legacy = fs.existsSync(diagDir)
     ? fs.readdirSync(diagDir).filter(name => /^11128-body-.*\.json$/.test(name))
@@ -30,21 +77,25 @@ if (!file) {
   if (legacy.length > 0) {
     file = path.join(diagDir, legacy.sort().at(-1))
     console.warn(`⚠️ 使用历史遗留的完整请求体快照（v0.5.0 起不再产生）：${file}`)
-  } else {
-    const shapes = fs.existsSync(diagDir) ? fs.readdirSync(diagDir).filter(name => /^11128-.*\.json$/.test(name)) : []
-    console.error('需要一份完整请求体 JSON 才能二分定位。')
-    console.error('用法：node tools/bisect-11128.mjs <payload.json>')
-    if (shapes.length > 0) {
-      console.error(`\n已有的结构指纹（只含形状，不含正文，可用于比对维度）：`)
-      for (const name of shapes.sort()) {
-        try {
-          const shape = JSON.parse(fs.readFileSync(path.join(diagDir, name), 'utf8'))
-          console.error(`  ${name}: roles=${JSON.stringify(shape.roles)} tools=${shape.tools?.count ?? 0} max_tokens=${shape.max_tokens}`)
-        } catch { console.error(`  ${name}: (读取失败)`) }
-      }
-    }
-    process.exit(1)
   }
+}
+if (!file) {
+  const shapes = fs.existsSync(diagDir) ? fs.readdirSync(diagDir).filter(name => /^11128-.*\.json$/.test(name)) : []
+  console.error('需要一份完整请求体 JSON 才能二分定位。')
+  console.error('用法：')
+  console.error('  node tools/bisect-11128.mjs <payload.json>      # 直接给文件')
+  console.error('  node tools/bisect-11128.mjs <payload-dir>       # 取目录里最新的 .json')
+  console.error('  CREDIT_HUB_BISECT_PAYLOAD_DIR=<dir> node tools/bisect-11128.mjs   # 约定目录')
+  if (shapes.length > 0) {
+    console.error(`\n已有的结构指纹（只含形状，不含正文，可用于比对维度）：`)
+    for (const name of shapes.sort()) {
+      try {
+        const shape = JSON.parse(fs.readFileSync(path.join(diagDir, name), 'utf8'))
+        console.error(`  ${name}: roles=${JSON.stringify(shape.roles)} tools=${shape.tools?.count ?? 0} max_tokens=${shape.max_tokens}`)
+      } catch { console.error(`  ${name}: (读取失败)`) }
+    }
+  }
+  process.exit(1)
 }
 const base = JSON.parse(fs.readFileSync(file, 'utf8'))
 // 落盘的是**上游 body**，model 是裸 id（deepseek-v4.1-flash）；网关要目录 id。
@@ -57,7 +108,7 @@ console.log(`目录 id: ${base.model} | 消息数: ${base.messages?.length ?? 0}
 const send = async body => {
   const response = await fetch(endpoint, {
     method: 'POST',
-    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+    headers: { authorization: `Bearer ${apiKey()}`, 'content-type': 'application/json' },
     body: JSON.stringify(body),
   })
   const text = await response.text()

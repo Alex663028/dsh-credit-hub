@@ -70,6 +70,8 @@ export function startGateway({ stores, hub, logger, settings, log, sseCapBytes =
   let stats = { requests: 0, ok: 0, failed: 0, lastAt: 0, rateLimited: 0 }
   let starting = null
   let boundPort = null
+  // 网关不可用原因（端口被另一实例占用等）。null = 正常。供 /diagnostics 与设置页展示。
+  let gatewayBlocked = null
   // 速率限制（优先级六）：120 突发容量，每 500ms 回填 1 个（≈2 req/s 持续速率）。
   // 内存态，重启复位。msPerToken 语义：回填 1 个令牌需要的毫秒数。
   const rateLimit = createTokenBucket({ capacity: 120, msPerToken: 500 })
@@ -757,7 +759,18 @@ export function startGateway({ stores, hub, logger, settings, log, sseCapBytes =
         resolve(server)
       })
     })
-    const ipv4 = await listenOn('127.0.0.1', 4)
+    // 端口被另一实例占用：不再当成崩溃告警，而是明确标记「网关不可用 + 原因」，
+    // 让 /diagnostics 与设置页能显示「8330 已被另一个实例占用」而不是含糊的启动失败。
+    const ipv4 = await listenOn('127.0.0.1', 4).catch(error => {
+      if (error?.code === 'EADDRINUSE') {
+        gatewayBlocked = `端口 ${port} 已被另一个实例占用（同一 {DSH_HOME} 不支持双开网关）`
+        logger?.warn?.(`credit-hub: 本地网关未启动 —— ${gatewayBlocked}`)
+        log?.({ scope: 'gateway', level: 'error', message: `gateway start: ${gatewayBlocked}` })
+        return null
+      }
+      throw error
+    })
+    if (ipv4 === null) return bind()
     servers.push(ipv4)
     boundPort = port
     try {
@@ -782,6 +795,7 @@ export function startGateway({ stores, hub, logger, settings, log, sseCapBytes =
     const closing = servers
     servers = []
     boundPort = null
+    gatewayBlocked = null
     if (starting) { try { await starting } catch {} }
     await Promise.all(closing.map(server => new Promise(resolve => {
       let done = false
@@ -806,5 +820,7 @@ export function startGateway({ stores, hub, logger, settings, log, sseCapBytes =
     },
     bind,
     stats: () => ({ ...stats }),
+    /** 网关不可用原因（null = 正常）。第二实例占用端口时给出明确文案。 */
+    blockedReason: () => gatewayBlocked,
   }
 }

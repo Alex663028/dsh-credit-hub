@@ -22,6 +22,7 @@ import { createNormalizer } from './normalize.js'
 import { toChatMessages, toChatTools, repairWorkbuddyBody, takePairingStats, takeVendorNeutralized, demoteSystemToUser } from './wire.js'
 import { mintId, now, clamp, sanitizeEfforts } from './util.js'
 import { createSingleFlight } from './single-flight.js'
+import { createCrossProcessLock } from './cross-process-lock.js'
 
 const CHAT_BASE = { cn: 'https://copilot.tencent.com', global: 'https://www.workbuddy.ai' }
 const BILLING_BASE = { cn: 'https://www.codebuddy.cn', global: 'https://www.workbuddy.ai' }
@@ -279,6 +280,10 @@ export function createWorkbuddyRuntime({ stores, log, warn, onAccountsChanged })
   const refreshFlights = createSingleFlight({
     onJoin: key => log?.(`credit-hub: workbuddy 账号 ${key} 已在刷新中，本次复用同一请求（反重放）`),
   })
+  // 跨进程互斥：refreshToken 反重放（12153）不只发生在同进程——同一 {DSH_HOME}
+  // 起第二个实例时，两个进程会同时 refresh 同一账号。锁文件在数据目录，owner token
+  // + 心跳判定占用；拿不到就**跳过这一轮**（token 还有 10min 余量，下轮 tick 会再来）。
+  const xproc = createCrossProcessLock({ dir: stores.dir })
   const modelCache = new Map()
   // 11102（模型被后端拒绝）负缓存：`<realm>/<modelId>` → 隐藏截止时间
   const modelBlockUntil = new Map()
@@ -410,25 +415,37 @@ export function createWorkbuddyRuntime({ stores, log, warn, onAccountsChanged })
   // 永久卡在「刷新中」。并发调用共享同一次上游请求与同一份结果。
   function refreshAccount(account) {
     return refreshFlights.run(account.id, async () => {
-      const base = CHAT_BASE[account.realm]
-      const body = await postJson(`${base}/v2/plugin/auth/token/refresh`, { headers: refreshHeaders(account), body: undefined })
-      if (body?.code !== 0 || !body?.data?.accessToken) {
-        const verdict = classify(200, body, body?.msg)
-        if (verdict === 'session-dead' || verdict === 'account-fault') {
-          account.state = 'dead'
-          account.reason = body?.msg ?? 'refresh rejected'
-          warn?.(`credit-hub: workbuddy ${account.label} refresh rejected — 重新登录该账号`)
-        }
+      // 跨进程串行：另一实例正在刷新同一账号时先等（≤2s）；仍拿不到就跳过这一轮——
+      // token 尚有 10min 余量，下轮 tick 会再试。**绝不能**并发发第二发 refresh（12153）。
+      const held = await xproc.acquire(account.id, { waitMs: 2000 })
+      if (!held.acquired) {
+        const other = held.owner?.pid ?? '?'
+        log?.(`credit-hub: workbuddy ${account.label} 刷新被另一进程占用（pid=${other}），本轮跳过`)
         return false
       }
-      account.auth = {
-        accessToken: body.data.accessToken,
-        refreshToken: body.data.refreshToken ?? account.auth.refreshToken,
-        expiresAt: now() + Number(body.data.expiresIn ?? 5184000) * 1000,
-        domain: body.data.domain ?? account.auth.domain,
+      try {
+        const base = CHAT_BASE[account.realm]
+        const body = await postJson(`${base}/v2/plugin/auth/token/refresh`, { headers: refreshHeaders(account), body: undefined })
+        if (body?.code !== 0 || !body?.data?.accessToken) {
+          const verdict = classify(200, body, body?.msg)
+          if (verdict === 'session-dead' || verdict === 'account-fault') {
+            account.state = 'dead'
+            account.reason = body?.msg ?? 'refresh rejected'
+            warn?.(`credit-hub: workbuddy ${account.label} refresh rejected — 重新登录该账号`)
+          }
+          return false
+        }
+        account.auth = {
+          accessToken: body.data.accessToken,
+          refreshToken: body.data.refreshToken ?? account.auth.refreshToken,
+          expiresAt: now() + Number(body.data.expiresIn ?? 5184000) * 1000,
+          domain: body.data.domain ?? account.auth.domain,
+        }
+        writeAccounts(readAccounts())
+        return true
+      } finally {
+        xproc.release(account.id)
       }
-      writeAccounts(readAccounts())
-      return true
     })
   }
 

@@ -176,6 +176,9 @@ export function createApiRoutes(deps) {
             running: gateway.running,
             bind: gateway.running ? gateway.bind() : null,
             stats: gateway.stats(),
+            // 端口被另一实例占用等明确原因（null = 正常）。双开时设置页要能看出
+            // 「不是崩溃，是另一个实例占着端口」而不是含糊的启动失败。
+            blockedReason: typeof gateway.blockedReason === 'function' ? gateway.blockedReason() : null,
           },
           channels: {
             workbuddy: workbuddy.status(),
