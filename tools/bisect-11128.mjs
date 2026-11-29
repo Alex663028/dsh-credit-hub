@@ -1,11 +1,14 @@
 /**
  * 11128 最小触发点二分定位。
  *
- * 读 diag/11128-body-*.json（插件在失败时落下的完整请求体），对 messages 做
- * 二分：保留 system + 前缀若干条，找到"最短的仍会失败"的前缀，再逐条比对，
- * 打印最小失败集合的结构与正文片段。全部经 8330 网关发真实请求。
+ * 读一份**完整请求体** JSON（由操作者自己从客户端导出 / 从历史 diag 备份取），
+ * 对 messages 做二分：保留 system + 前缀若干条，找到"最短的仍会失败"的前缀，
+ * 再逐条比对，打印最小失败集合的结构。全部经 8330 网关发真实请求。
  *
- * 用法：node tools/bisect-11128.mjs
+ * 注意：v0.5.0 起插件只落**结构指纹**（`diag/11128-*.json`，不含正文），
+ * 不再写 `11128-body-*.json`。要复现定位，请自行提供请求体文件：
+ *
+ * 用法：node tools/bisect-11128.mjs <payload.json>
  */
 
 import fs from 'node:fs'
@@ -18,14 +21,31 @@ const keyFile = path.join(home, 'credit-hub', 'gateway', 'api-key')
 const apiKey = fs.readFileSync(keyFile, 'utf8').trim()
 const endpoint = 'http://127.0.0.1:8330/v1/chat/completions'
 
-const files = fs.existsSync(diagDir)
-  ? fs.readdirSync(diagDir).filter(name => /^11128-body-.*\.json$/.test(name))
-  : []
-if (files.length === 0) {
-  console.error('没有找到 11128-body-*.json —— 先在对话框里触发一次失败')
-  process.exit(1)
+const argPath = process.argv[2]
+let file = argPath
+if (!file) {
+  const legacy = fs.existsSync(diagDir)
+    ? fs.readdirSync(diagDir).filter(name => /^11128-body-.*\.json$/.test(name))
+    : []
+  if (legacy.length > 0) {
+    file = path.join(diagDir, legacy.sort().at(-1))
+    console.warn(`⚠️ 使用历史遗留的完整请求体快照（v0.5.0 起不再产生）：${file}`)
+  } else {
+    const shapes = fs.existsSync(diagDir) ? fs.readdirSync(diagDir).filter(name => /^11128-.*\.json$/.test(name)) : []
+    console.error('需要一份完整请求体 JSON 才能二分定位。')
+    console.error('用法：node tools/bisect-11128.mjs <payload.json>')
+    if (shapes.length > 0) {
+      console.error(`\n已有的结构指纹（只含形状，不含正文，可用于比对维度）：`)
+      for (const name of shapes.sort()) {
+        try {
+          const shape = JSON.parse(fs.readFileSync(path.join(diagDir, name), 'utf8'))
+          console.error(`  ${name}: roles=${JSON.stringify(shape.roles)} tools=${shape.tools?.count ?? 0} max_tokens=${shape.max_tokens}`)
+        } catch { console.error(`  ${name}: (读取失败)`) }
+      }
+    }
+    process.exit(1)
+  }
 }
-const file = path.join(diagDir, files.sort().at(-1))
 const base = JSON.parse(fs.readFileSync(file, 'utf8'))
 // 落盘的是**上游 body**，model 是裸 id（deepseek-v4.1-flash）；网关要目录 id。
 // 从文件名推断 realm，拼回 wb/<realm>/<model>。
