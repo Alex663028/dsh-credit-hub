@@ -88,18 +88,27 @@ POST /v1/messages
 `/gateway` 同时返回 `keyFingerprint` 便于核对。若要更强的写保护，可设置 `adminKey`，
 之后所有非 GET 请求必须带 `x-credit-hub-admin: <adminKey>`（设置页本身不带该头，故默认关闭）。
 
+**管理密钥隔离**：`adminKey` 不存 `settings.json`，而是单独写入 `{DSH_HOME}/credit-hub/secrets.json`
+（0600 原子写）；`GET /settings` **永不回显密钥**，只返回 `adminKeySet: true|false`，
+写入时用常量时间比较校验。旧版存在 `settings.json` 里的密钥会在首次启动时自动搬到
+`secrets.json` 并删除旧键（先写新库再删旧键，中途崩溃也不会丢凭据）。
+
 模型 id 前缀：`wb/`（WorkBuddy 原生）、`up/`（自填上游）、`pk/`（渠道包桥接）、`combo/`（降级链）。
 
 ## 数据与凭据
 
-- 数据目录：`{DSH_HOME}/credit-hub/`（settings.json / routes.json / accounts.json / usage.json / gateway/ / channel-pack/ / logs.jsonl）
+- 数据目录：`{DSH_HOME}/credit-hub/`（settings.json / secrets.json / routes.json / accounts.json / usage.json / gateway/ / channel-pack/ / logs.jsonl）
 - WorkBuddy token 与上游 API Key 只写 `accounts.json`（0600 原子写 + fsync），管理接口只回 `hasKey` 与指纹
+- 管理密钥 `adminKey` 只写 `secrets.json`（0600），不进 `settings.json`，也不经任何 GET 回显
 - **Windows ACL**：Node 的 0600 在 Windows 只影响只读位，所以首次写凭据文件时会 best-effort 调 `icacls`
   去掉继承并只授权当前用户；失败不影响写入。也可手动执行
   `icacls "<文件>" /inheritance:r /grant:r "$env:USERDOMAIN\$env:USERNAME:(F)"`
 - **日志脱敏**：网关只记 method / 模型 / 字节数 / 消息条数，**不记请求体**；历史日志读出一律把
-  `body=...` 替换为 `[redacted]`。超过 1MB 轮换成 `.old` 并清掉上一份，不会无限堆积。
-  逐模型用量 `usage.json` 节流落盘，进程重启不再清零。
+  `body=...` 替换为 `[redacted]`。WorkBuddy 11128 诊断落盘同样只写**结构指纹**
+  （键名 / 类型 / 长度，深度封顶，敏感键名打码），不含任何对话正文，并会清理旧版遗留的完整请求体文件。
+- **日志异步写**：JSONL 落盘改为内存缓冲 + 异步批量 flush（队列上限 2000 条，溢出丢最旧并只告警一次），
+  不再在事件循环上做 `appendFileSync` / `statSync` / `renameSync`；超过 1MB 轮换成 `.old` 且不丢行，
+  不会无限堆积。逐模型用量 `usage.json` 节流落盘，进程重启不再清零。
 - channel-pack 状态隔离在 `{DSH_HOME}/credit-hub/channel-pack/`。旧版因 pack 内部又拼一层，文件实际落在
   `channel-pack/channel-pack/`；**v0.2.1 起读写同时兼容两层路径，既有账号/积分数据无需迁移**。
 - **平台差异**：0600/0700 权限位只在 POSIX 生效；Windows 下 Node 的 mode 仅影响只读位，

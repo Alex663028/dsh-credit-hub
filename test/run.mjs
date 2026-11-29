@@ -17,7 +17,7 @@ import { sanitizeEfforts, finiteOr } from '../src/util.js'
 import { createStores, mintKey } from '../src/store.js'
 import { createHubRuntime } from '../src/hub.js'
 import { createUpstreamRuntime } from '../src/aggregate.js'
-import { createWorkbuddyRuntime, parseWorkbuddyModelId } from '../src/workbuddy.js'
+import { createWorkbuddyRuntime, parseWorkbuddyModelId, dumpBodyShape } from '../src/workbuddy.js'
 import { startGateway, clampMaxTokens } from '../src/forward.js'
 import { createPackBridge, parsePackModelId } from '../src/pack-bridge.js'
 import { packStateView, packStateFiles } from '../src/pack-mount.js'
@@ -396,6 +396,59 @@ await testAsync('workbuddy runtime assembly (no network)', async () => {
   stores.dispose()
   await rmDir(dir)
 })
+
+// ── 11128 诊断落盘：只写结构指纹，绝不落用户正文 ────────────────────────────
+test('workbuddy diagnostics dump stores redacted shape only (no prompt text)', () => {
+  const dir = tmpDir('ch-diag-')
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = dir
+  try {
+    const canary = 'CANARY-用户机密-9f3a'
+    const body = {
+      model: 'wb/cn/glm-5.3',
+      max_tokens: 4096,
+      stream: true,
+      thinking: { type: 'enabled' },
+      tools: [{ type: 'function', function: { name: 'read_file', description: `${canary} 描述`, parameters: { type: 'object', properties: { path: { type: 'string', description: `${canary} 参数` } } } } }],
+      messages: [
+        { role: 'system', content: `${canary} 系统提示词` },
+        { role: 'user', content: [{ type: 'text', text: `${canary} 用户正文` }] },
+        { role: 'assistant', content: 'ok', tool_calls: [{ id: 'call_x', type: 'function', function: { name: 'read_file', arguments: `{"path":"${canary}"}` } }] },
+        { role: 'tool', tool_call_id: 'call_x', content: `${canary} 文件内容` },
+      ],
+      api_key: canary,
+      metadata: { authorization: canary },
+    }
+    dumpBodyShape(body, 'cn-glm-5.3')
+    const diagDir = path.join(dir, 'credit-hub', 'diag')
+    const files = fs.readdirSync(diagDir)
+    assert.deepStrictEqual(files.filter(name => name.startsWith('11128-body-')), [], '不得再落完整请求体文件')
+    const shapeFile = files.find(name => name.startsWith('11128-'))
+    assert(shapeFile, '必须写出结构指纹文件')
+    const raw = fs.readFileSync(path.join(diagDir, shapeFile), 'utf8')
+    assert(!raw.includes(canary), '结构指纹里绝不能出现正文内容')
+    assert(!raw.includes('系统提示词') && !raw.includes('用户正文') && !raw.includes('文件内容'), '任何消息正文都不得落盘')
+    const parsed = JSON.parse(raw)
+    assert.equal(parsed.version, 2)
+    assert.equal(parsed.messageCount, 4)
+    assert.deepStrictEqual(parsed.roles, ['system', 'user', 'assistant', 'tool'])
+    // 字符串一律折叠成 {type,len}，枚举白名单除外
+    assert.equal(parsed.messages[0].content.type, 'string')
+    assert.equal(parsed.messages[0].content.len, `${canary} 系统提示词`.length)
+    assert.equal(parsed.messages[0].content.head, undefined, '旧版的 head 截断字段必须移除')
+    assert.equal(parsed.messages[2].tool_calls, 1)
+    // 数组内容只留元素形状
+    assert.equal(parsed.messages[1].content.type, 'array')
+    assert.equal(parsed.messages[1].content.len, 1)
+    // 敏感键名打码
+    assert(parsed.topLevelKeys.includes('api_key'))
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 
 // ── SSE 空闲超时 ───────────────────────────────────────────────────────────
 await testAsync('postSse idle timeout rejects fast and cancels stream', async () => {
@@ -1555,6 +1608,222 @@ await testAsync('breaker diagnostics API: GET /breaker view + POST /breaker/rese
     stores.dispose()
     await rmDir(dir)
   }
+})
+
+await testAsync('admin key isolated in secrets store: never echoed by /settings, constant-time guard', async () => {
+  const { default: http } = await import('node:http')
+  const { createApiRoutes } = await import('../src/api.js')
+  const dir = tmpDir('ch-adm-')
+  const stores = createStores(dir)
+  const api = createApiRoutes({
+    stores,
+    hub: { invalidate: () => {}, breaker: () => ({}), catalog: async () => [], catalogStatus: () => ({}) },
+    workbuddy: { status: () => ({}) }, upstreams: { status: () => ({}) },
+    gateway: { running: false, stats: () => ({}), start: async () => {}, stop: async () => {} },
+    version: 'test-version', settingsKeys: ['enabled', 'gatewayPort', 'adminKey'],
+    logs: () => [], clearLogs: () => {},
+    log: () => {}, warn: () => {},
+  })
+  const server = http.createServer(api)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/api/credit-hub`
+  const secret = 'admin-secret-value-0f3a'
+  try {
+    // 写入管理密钥：只进 secrets.json
+    const saved = await fetch(`${base}/settings`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ adminKey: secret, gatewayPort: 8330 }),
+    })
+    assert.equal(saved.status, 200)
+    const savedBody = await saved.json()
+    assert.equal(savedBody.settings.adminKey, undefined, '写入响应也不得回显 adminKey')
+    assert.equal(savedBody.settings.adminKeySet, true, '只回 adminKeySet 布尔')
+
+    const settingsFile = path.join(stores.dir, 'settings.json')
+    const secretsFile = path.join(stores.dir, 'secrets.json')
+    assert(!fs.readFileSync(settingsFile, 'utf8').includes(secret), 'settings.json 不得含管理密钥')
+    assert(fs.readFileSync(secretsFile, 'utf8').includes(secret), '密钥必须落在 secrets.json')
+    if (process.platform !== 'win32') {
+      const mode = fs.statSync(secretsFile).mode & 0o777
+      assert.equal(mode, 0o600, `secrets.json 必须 0600（实际 ${mode.toString(8)}）`)
+    }
+
+    // GET /settings 永不回显
+    const got = await (await fetch(`${base}/settings`)).json()
+    assert.equal(got.settings.adminKey, undefined)
+    assert.equal(got.settings.adminKeySet, true)
+    assert(!JSON.stringify(got).includes(secret), '任何 GET 响应都不得含密钥明文')
+
+    // 写操作必须带正确密钥，错误密钥 401（常量时间比较不改变判定结果）
+    const noHeader = await fetch(`${base}/settings`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }) })
+    assert.equal(noHeader.status, 401)
+    const wrong = await fetch(`${base}/settings`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-credit-hub-admin': `${secret}x` }, body: JSON.stringify({ enabled: true }) })
+    assert.equal(wrong.status, 401, '长度不同也必须拒绝')
+    const shorter = await fetch(`${base}/settings`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-credit-hub-admin': secret.slice(0, 10) }, body: JSON.stringify({ enabled: true }) })
+    assert.equal(shorter.status, 401, '前缀不得通过')
+    const right = await fetch(`${base}/settings`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-credit-hub-admin': secret }, body: JSON.stringify({ enabled: true }) })
+    assert.equal(right.status, 200, '正确密钥必须放行')
+    // GET 仍无需鉴权（设置页自身不带凭证）
+    assert.equal((await fetch(`${base}/settings`)).status, 200)
+
+    // 清空即关闭：adminKeySet 回到 false，secrets 里整键删除
+    await fetch(`${base}/settings`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-credit-hub-admin': secret }, body: JSON.stringify({ adminKey: '' }) })
+    const cleared = await (await fetch(`${base}/settings`)).json()
+    assert.equal(cleared.settings.adminKeySet, false)
+    assert(!('adminKey' in JSON.parse(fs.readFileSync(secretsFile, 'utf8'))), '清空后不留空串')
+
+    // 旧版残留迁移：settings.json 里还有 adminKey → migrate 搬到 secrets 并删旧键
+    stores.secrets.update(current => { const copy = { ...current }; delete copy.adminKey; return copy })
+    stores.settings.update(current => ({ ...current, adminKey: 'legacy-key-abc' }))
+    stores.migrate()
+    assert.equal(stores.settings.load().adminKey, undefined, 'settings.json 旧键必须删除')
+    assert.equal(stores.secrets.load().adminKey, 'legacy-key-abc', '密钥搬到 secrets.json')
+    const afterMigrate = await (await fetch(`${base}/settings`)).json()
+    assert.equal(afterMigrate.settings.adminKey, undefined)
+    assert.equal(afterMigrate.settings.adminKeySet, true)
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+    stores.dispose()
+    await rmDir(dir)
+  }
+})
+
+// ── 异步落盘日志：不阻塞事件循环、轮换不丢行、队列有上限 ─────────────────────
+await testAsync('log sink: async append never blocks, rotates losslessly, caps queue', async () => {
+  const { createLogFile } = await import('../src/log-file.js')
+  const dir = tmpDir('ch-log-')
+  const file = path.join(dir, 'logs.jsonl')
+  try {
+    const errors = []
+    const drops = []
+    const sink = createLogFile({
+      file,
+      maxBytes: 2 * 1024,
+      maxQueue: 50,
+      onError: error => errors.push(error),
+      onDrop: dropped => drops.push(dropped),
+    })
+
+    // push 是同步入队、绝不写盘：文件此刻还不存在
+    const big = 'x'.repeat(400)
+    for (let i = 0; i < 10; i++) sink.push({ at: Date.now(), level: 'info', message: `${i}:${big}` })
+    assert.equal(fs.existsSync(file), false, 'push 不得同步写盘')
+    assert.equal(sink.pending, 10)
+
+    // 事件循环未被阻塞的证据：一个 0ms 定时器在 flush 之前就能跑
+    let ticked = false
+    const timer = new Promise(resolve => setTimeout(() => { ticked = true; resolve() }, 0))
+    await timer
+    assert(ticked)
+
+    await sink.flush()
+    assert.equal(sink.pending, 0)
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n')
+    assert.equal(lines.length, 10, 'flush 后 10 行齐')
+    for (const line of lines) JSON.parse(line) // 每行都是合法 JSON
+
+    // 轮换：继续写超过 2KB → 旧内容进 .old，新内容进主文件，行不丢
+    for (let i = 0; i < 20; i++) sink.push({ at: Date.now(), level: 'warn', message: `${i}:${big}` })
+    await sink.flush()
+    assert(sink.rotateCount >= 1, '超过 maxBytes 必须轮换')
+    const oldLines = fs.readFileSync(`${file}.old`, 'utf8').trim().split('\n')
+    const newLines = fs.readFileSync(file, 'utf8').trim().split('\n')
+    const total = oldLines.length + newLines.length
+    assert.equal(total, sink.writtenTotal, `轮换不丢行（写完 ${sink.writtenTotal}，实际 ${total}）`)
+    for (const line of [...oldLines, ...newLines]) JSON.parse(line)
+    assert.equal(errors.length, 0, `不应有写失败：${errors.map(e => e?.message).join(', ')}`)
+
+    // 队列上限：一次灌 200 条，pending 不超过 maxQueue，丢最旧并只告警一次
+    for (let i = 0; i < 200; i++) sink.push({ at: Date.now(), level: 'info', message: `flood-${i}` })
+    assert(sink.pending <= 50, `队列必须有上限（实际 ${sink.pending}）`)
+    assert(sink.droppedTotal >= 150, `应丢弃最旧的溢出部分（实际 ${sink.droppedTotal}）`)
+    assert.equal(drops.length, 1, '丢弃告警只报一次')
+    await sink.flush()
+    const tail = fs.readFileSync(file, 'utf8').trim().split('\n').slice(-1)[0]
+    assert(JSON.parse(tail).message.endsWith('flood-199'), '保留的是最新行（丢最旧）')
+
+    // close 会写完残留并停止接收
+    sink.push({ at: Date.now(), level: 'info', message: 'last-line' })
+    await sink.close()
+    assert.equal(sink.push({ at: Date.now(), message: 'after-close' }), false, 'close 后不再接收')
+    const after = fs.readFileSync(file, 'utf8')
+    assert(after.includes('last-line'), 'close 必须把残留写出去')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// ── SSE 写出器：跨协议统一的上限/断开/收尾语义 ────────────────────────────
+await testAsync('SSE writer: uniform cap, idempotent end, abort-aware across all wires', async () => {
+  const { createSSEWriter, DEFAULT_SSE_CAP } = await import('../src/sse.js')
+  const { EventEmitter } = await import('node:events')
+
+  /** 最小 res 替身：记录写入字节，模拟 backpressure / close 事件。 */
+  const fakeRes = ({ highWater = false } = {}) => {
+    const res = new EventEmitter()
+    res.chunks = []
+    res.writableEnded = false
+    res.endCount = 0
+    res.write = text => { if (res.writableEnded) throw new Error('write after end'); res.chunks.push(text); return highWater === false }
+    res.end = () => { res.endCount += 1; res.writableEnded = true }
+    return res
+  }
+
+  // 1) 默认上限与三条线一致：OpenAI/Anthropic/Responses 都用 DEFAULT_SSE_CAP
+  assert.equal(DEFAULT_SSE_CAP, 64 * 1024 * 1024)
+  const res1 = fakeRes()
+  const w1 = createSSEWriter({ res: res1 })
+  assert.equal(w1.write('data: 1\n\n'), true)
+  assert.equal(w1.bytes, 9)
+  assert.equal(w1.frames, 1)
+  assert.equal(w1.end(), true)
+  assert.equal(w1.end(), false, 'end 必须幂等')
+  assert.equal(res1.endCount, 1, '不能二次 res.end()')
+
+  // 2) 超限：拒绝写入并置 capped，writable 变 false
+  const res2 = fakeRes()
+  const w2 = createSSEWriter({ res: res2, capBytes: 32 })
+  assert.equal(w2.write('x'.repeat(20)), true)
+  assert.equal(w2.write('x'.repeat(20)), false, '超过上限必须拒绝')
+  assert.equal(w2.capped, true)
+  assert.equal(w2.writable, false)
+  assert.equal(res2.chunks.length, 1, '被拒绝的那次不得写入 res')
+  // 截断说明帧仍能发出（allowFinalFrame 解除 cap）
+  w2.allowFinalFrame()
+  assert.equal(w2.write('data: capped\n\n'), true, '截断说明帧必须能写出去')
+
+  // 3) 客户端断开：close 且未 end → aborted，之后写入静默丢弃
+  const res3 = fakeRes()
+  const w3 = createSSEWriter({ res: res3 })
+  w3.write('data: 1\n\n')
+  res3.emit('close')
+  assert.equal(w3.aborted, true)
+  assert.equal(w3.writable, false)
+  assert.equal(w3.write('data: 2\n\n'), false, 'aborted 后不得再写')
+  assert.equal(res3.chunks.length, 1)
+
+  // 4) 正常 end 之后再触发 close 不算断开
+  const res4 = fakeRes()
+  const w4 = createSSEWriter({ res: res4 })
+  w4.end()
+  res4.writableEnded = true
+  res4.emit('close')
+  assert.equal(w4.aborted, false, '正常收尾后的 close 不是断开')
+
+  // 5) 背压可观测（res.write 返回 false）
+  const res5 = fakeRes()
+  const w5 = createSSEWriter({ res: res5 })
+  res5.write = text => { res5.chunks.push(text); return false }
+  w5.write('data: 1\n\n')
+  assert.equal(w5.backpressure, true, '慢客户端必须能被观测到')
+
+  // 6) 三条线各自的帧格式仍正确
+  const res6 = fakeRes()
+  const w6 = createSSEWriter({ res: res6 })
+  w6.writeData({ a: 1 })
+  w6.writeEvent('message_delta', { type: 'message_delta' })
+  assert.equal(res6.chunks[0], 'data: {"a":1}\n\n')
+  assert.equal(res6.chunks[1], 'event: message_delta\ndata: {"type":"message_delta"}\n\n')
 })
 
 await testAsync('hub sourceStatus reports per-source ok/count/error', async () => {

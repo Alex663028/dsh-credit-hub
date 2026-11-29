@@ -101,6 +101,9 @@ export function createStores(home = dshHome()) {
   const settings = jsonStore(path.join(dir, 'settings.json'), { defaults: {} })
   const accounts = jsonStore(path.join(dir, 'accounts.json'), { secret: true, defaults: { workbuddy: [] } })
   const routes = jsonStore(path.join(dir, 'routes.json'), { defaults: { combos: [] } })
+  // 管理密钥单独成库（0600）：settings.json 是 0644 的可读配置，任何被 GET
+  // /settings 原样回显的字段都会泄漏，故强鉴权凭据不与普通设置同库。
+  const secrets = jsonStore(path.join(dir, 'secrets.json'), { secret: true, defaults: {} })
   const gatewayDir = path.join(dir, 'gateway')
   return {
     dir,
@@ -108,6 +111,7 @@ export function createStores(home = dshHome()) {
     settings,
     accounts,
     routes,
+    secrets,
     gatewayDir,
     /** 一次性数据格式迁移：schemaVersion + 清理旧版签到标记（布尔值 / 不带账号后缀）。 */
     migrate() {
@@ -128,10 +132,27 @@ export function createStores(home = dshHome()) {
         }
       }
       if (changed) settings.save()
+      // 管理密钥搬家：旧版存在 settings.json（0644、且会被 /settings 回显），
+      // 迁到 secrets.json（0600）。先写新库再删旧键，中途崩溃也不会丢凭据。
+      const legacyAdminKey = current.adminKey
+      if (typeof legacyAdminKey === 'string' && legacyAdminKey !== '') {
+        const vault = secrets.load()
+        if (!vault.adminKey) {
+          vault.adminKey = legacyAdminKey
+          secrets.save()
+        }
+        delete current.adminKey
+        settings.save()
+        changed = true
+      } else if ('adminKey' in current) {
+        delete current.adminKey
+        settings.save()
+        changed = true
+      }
       return { changed, schemaVersion: 2 }
     },
     dispose() {
-      settings.dispose(); accounts.dispose(); routes.dispose()
+      settings.dispose(); accounts.dispose(); routes.dispose(); secrets.dispose()
     },
   }
 }

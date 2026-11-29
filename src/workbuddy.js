@@ -39,49 +39,79 @@ const MODELS_UA = 'CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0'
 /** 降级告警去重：同一原因只报一次，避免每次拉目录都刷屏。 */
 const degradationWarned = new Set()
 
+/** 敏感键名：任何层级出现都只留长度，绝不写内容。 */
+const SENSITIVE_KEY = /(key|token|secret|password|passwd|credential|authorization|cookie|session|signature)/i
+/** 结构指纹里允许的字符串取值（枚举/模式名一类公开常量），其余只记长度。 */
+const SAFE_LITERAL = /^(user|assistant|system|tool|developer|function|text|image_url|input_text|tool_use|tool_result|thinking|auto|none|low|medium|high|xhigh|json_object|json_schema|stop|length|tool_calls)$/
+
+/**
+ * 结构指纹：把任意值折叠成「形状」——键名、JS 类型、数组长度、字符串长度，
+ * 深度封顶。**不写任何字符串内容**（除白名单枚举值与敏感键名打码），
+ * 因此可以安全落盘，也不含用户对话。
+ */
+function shapeOf(value, depth = 0) {
+  if (depth > 6) return { type: typeof value, truncated: true }
+  if (value === null) return { type: 'null' }
+  if (Array.isArray(value)) {
+    return { type: 'array', len: value.length, items: value.slice(0, 24).map(item => shapeOf(item, depth + 1)) }
+  }
+  if (typeof value === 'string') {
+    // 只有 ASCII 短枚举才回显原值；其余（含中文/JSON 片段）一律只留长度
+    return SAFE_LITERAL.test(value) ? { type: 'string', value } : { type: 'string', len: value.length }
+  }
+  if (typeof value === 'object') {
+    const out = { type: 'object', keys: [] }
+    for (const [key, child] of Object.entries(value)) {
+      if (SENSITIVE_KEY.test(key)) { out.keys.push(`${key}:<redacted>`); continue }
+      out.keys.push([key, shapeOf(child, depth + 1)])
+    }
+    return out
+  }
+  return { type: typeof value }
+}
+
 /**
  * 11128 诊断转储：把失败请求的**结构指纹**写到数据目录，用于比对不可复现的
- * 渠道校验拦截。只记 role/键/长度等形状信息与正文前 120 字符，便于定位触发点；
- * 文件写在 {DSH_HOME}/credit-hub/diag/ 下，同一 model 只保留最后一次。
+ * 渠道校验拦截。只记 role/键名/类型/长度等形状信息，**不落任何正文**；
+ * 文件写在 {DSH_HOME}/credit-hub/diag/ 下，同一 tag 只保留最后一次。
  */
-function dumpBodyShape(body, tag) {
+export function dumpBodyShape(body, tag) {
   try {
     const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
     const dir = path.join(home, 'credit-hub', 'diag')
     fs.mkdirSync(dir, { recursive: true })
-    // 诊断期：首次 11128 落一份**完整请求体**供二分定位触发点（同 tag 覆盖）。
-    // 正文含用户对话，仅写本机数据目录，定位完成后应删除并去掉本段。
-    try {
-      fs.writeFileSync(path.join(dir, `11128-body-${tag.replace(/[^\w.-]+/g, '_')}.json`), JSON.stringify(body))
-    } catch {}
-    const brief = value => {
-      if (typeof value === 'string') return { len: value.length, head: value.slice(0, 120) }
-      if (Array.isArray(value)) return { len: value.length, kinds: [...new Set(value.map(v => v?.type ?? typeof v))] }
-      if (value && typeof value === 'object') return { keys: Object.keys(value) }
-      return value
-    }
+    const safeTag = String(tag ?? 'unknown').replace(/[^\w.-]+/g, '_').slice(0, 120)
     const shape = {
       at: new Date().toISOString(),
-      model: body.model,
-      topLevelKeys: Object.keys(body),
-      max_tokens: body.max_tokens,
-      stream: body.stream,
-      stream_options: body.stream_options,
-      thinking: body.thinking,
-      reasoning_effort: body.reasoning_effort,
-      tools: body.tools ? { count: body.tools.length, sample: body.tools.slice(0, 2) } : undefined,
-      messageCount: body.messages?.length ?? 0,
-      roles: body.messages?.map(m => m.role),
-      // 每条只留形状：role / content 类型 / tool_calls 数 / 是否有 reasoning
-      messages: body.messages?.map(m => ({
-        role: m.role,
-        content: brief(m.content),
-        tool_calls: m.tool_calls ? m.tool_calls.length : undefined,
-        tool_call_id: m.tool_call_id,
-        reasoning: m.reasoning_content !== undefined ? m.reasoning_content.length : undefined,
-      })),
+      version: 2,
+      note: 'redacted structural shape only; no prompt/tool text is stored',
+      model: typeof body?.model === 'string' ? body.model.slice(0, 120) : undefined,
+      topLevelKeys: body && typeof body === 'object' ? Object.keys(body) : [],
+      max_tokens: body?.max_tokens,
+      stream: body?.stream,
+      stream_options: body?.stream_options,
+      thinking: body?.thinking,
+      reasoning_effort: body?.reasoning_effort,
+      tools: Array.isArray(body?.tools)
+        ? { count: body.tools.length, sample: body.tools.slice(0, 2).map(tool => shapeOf(tool)) }
+        : undefined,
+      messageCount: body?.messages?.length ?? 0,
+      roles: Array.isArray(body?.messages) ? body.messages.map(m => m?.role) : [],
+      messages: Array.isArray(body?.messages)
+        ? body.messages.map(message => ({
+          role: message?.role,
+          content: shapeOf(message?.content),
+          tool_calls: Array.isArray(message?.tool_calls) ? message.tool_calls.length : undefined,
+          tool_call_id: message?.tool_call_id ? { len: String(message.tool_call_id).length } : undefined,
+          reasoning: typeof message?.reasoning_content === 'string' ? message.reasoning_content.length : undefined,
+        }))
+        : [],
     }
-    fs.writeFileSync(path.join(dir, `11128-${tag.replace(/[^\w.-]+/g, '_')}.json`), JSON.stringify(shape, null, 2))
+    fs.writeFileSync(path.join(dir, `11128-${safeTag}.json`), JSON.stringify(shape, null, 2))
+    // 清理历史版本遗留的完整请求体落盘（诊断期临时产物，含用户正文）
+    for (const legacy of fs.readdirSync(dir).filter(name => name.startsWith('11128-body-'))) {
+      try { fs.unlinkSync(path.join(dir, legacy)) } catch {}
+    }
   } catch {}
 }
 

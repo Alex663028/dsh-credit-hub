@@ -79,6 +79,8 @@ runCombo（降级链核心）
 | `src/http.js` | postJson/getJson/postSse + UpstreamError（category/retryable） | 统一错误模型 |
 | `src/validate.js` | 管理面输入校验（400 + 逐字段原因） | |
 | `src/rate-limit.js` | 令牌桶限流 + 鉴权失败计数器 | 优先级六 |
+| `src/sse.js` | 统一 SSE 写出器（三线共用：64MB 上限 / 断开 / 背压 / 幂等收尾） | 优先级四 |
+| `src/log-file.js` | 异步 JSONL 日志（内存队列 + 批量 flush + 无丢行轮换） | 优先级六 |
 | `src/store.js` | JSON 持久化（原子写 + fsync + 迁移） | |
 | `src/api.js` | 管理面 REST 路由 | |
 | `src/util.js` | mintId / clamp / createRing | |
@@ -90,6 +92,10 @@ runCombo（降级链核心）
 - **熔断是内存态**：不落盘。重启复位是特性不是缺陷——避免把一次抖动永久写进配置。
 - **catalog 重入闸门**：宿主 llm 注册表枚举可能经 packBridge 反向调 catalog（自激递归曾致 OOM exit 134）。in-flight 等待 2s 上限：正常并发等得到，真递归拿空清单，不死锁也不指数展开。
 - **refresh 单飞**：WorkBuddy refreshToken 上游反重放（并发第二发整条链作废 12153），按账号严格串行化。
+- **管理密钥分库**：`adminKey` 存 `secrets.json`（0600），不进 `settings.json`——后者是 0644 的普通配置且会被 `GET /settings` 原样回显，同库保存等于把密钥交给任何能读页面的人。对外只回 `adminKeySet` 布尔，校验走 `timingSafeEqual`。
+- **SSE 三线同源**：三条协议线共用 `createSSEWriter`，上限/断开/背压/收尾语义只有一处实现。旧版只有 OpenAI 线有 64MB 上限，Anthropic 与 Responses 无上限是可写入 OOM 的真实缺口。
+- **日志不阻塞事件循环**：落盘走内存队列 + 异步批量 flush；队列有上限（溢出丢最旧并告警一次），轮换按已写字节数判断且不丢行。同步 `appendFileSync` + `statSync` + `renameSync` 在网关热路径上会拖慢 SSE 首字节。
+- **诊断只落结构指纹**：11128 诊断文件只含键名/类型/长度（深度封顶，敏感键名打码），除白名单枚举外不写任何字符串内容——诊断价值在形状比对，不在正文。
 
 ## 测试与 CI
 

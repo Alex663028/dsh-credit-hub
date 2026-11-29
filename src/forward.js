@@ -17,6 +17,7 @@ import { now, mintId } from './util.js'
 import { CODE } from './http.js'
 import { createTokenBucket, createFailureCounter } from './rate-limit.js'
 import { matchRoute, routeList } from './routes.js'
+import { createSSEWriter, DEFAULT_SSE_CAP } from './sse.js'
 import { openAiToHarness, openAiUsage, finishToOpenAi, openAiChunkFrames, partsText } from './transforms/openai.js'
 import { claudeToHarness, claudeUsage } from './transforms/claude.js'
 import { outcomeFinishToken, responsesInputToHarness, responsesToolsToHarness, responsesUsage } from './transforms/responses.js'
@@ -151,17 +152,11 @@ export function startGateway({ stores, hub, logger, settings, log }) {
       'x-accel-buffering': 'no',
     })
     const id = `chatcmpl-${Date.now().toString(36)}`
-    // 响应增长上限（优先级六）：默认 64MB/请求。失控上游吐无限内容时
-    // 在客户端侧截断，而不是任由内存与带宽被吃光。截断以 error 帧收尾。
-    const RESPONSE_CAP = 64 * 1024 * 1024
-    let responseBytes = 0
-    const frame = payload => {
-      const encoded = `data: ${JSON.stringify(payload)}\n\n`
-      responseBytes += Buffer.byteLength(encoded)
-      if (responseBytes > RESPONSE_CAP) return false
-      res.write(encoded)
-      return true
-    }
+    // 响应增长上限（优先级六/C4）：三条线共用 createSSEWriter 的 64MB 上限 +
+    // 断开/背压/收尾语义。失控上游吐无限内容时在客户端侧截断，而不是任由
+    // 内存与带宽被吃光。截断以 error 帧收尾。
+    const out = createSSEWriter({ res, capBytes: DEFAULT_SSE_CAP })
+    const frame = payload => out.writeData(payload)
     const base = { id, object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model }
     let toolIndex = 0
     let usage = null
@@ -169,11 +164,11 @@ export function startGateway({ stores, hub, logger, settings, log }) {
     let failure = null
     let openTool = null
     try {
-      let responseCapped = false
       for await (const chunk of call.stream({ ...options, signal })) {
-        if (signal.aborted) break
-        if (chunk.type === 'text-delta') { if (frame({ ...base, choices: [{ index: 0, delta: { content: chunk.text }, finish_reason: null }] }) === false) { responseCapped = true; break } }
-        else if (chunk.type === 'reasoning-delta') { if (frame({ ...base, choices: [{ index: 0, delta: { reasoning_content: chunk.text }, finish_reason: null }] }) === false) { responseCapped = true; break } }
+        // 断开 / 超限：立刻停止消费上游，别把剩余 token 也拉进来
+        if (signal.aborted || out.writable !== true) break
+        if (chunk.type === 'text-delta') { if (frame({ ...base, choices: [{ index: 0, delta: { content: chunk.text }, finish_reason: null }] }) === false) break }
+        else if (chunk.type === 'reasoning-delta') { if (frame({ ...base, choices: [{ index: 0, delta: { reasoning_content: chunk.text }, finish_reason: null }] }) === false) break }
         else if (chunk.type === 'tool-call-delta') {
           openTool = openTool ?? { index: toolIndex, id: chunk.id, name: chunk.name ?? '', args: '' }
           if (chunk.id) openTool.id = chunk.id
@@ -200,9 +195,12 @@ export function startGateway({ stores, hub, logger, settings, log }) {
           }
         }
       }
-      if (responseCapped && failure === null) {
-        failure = { message: `响应超过 ${Math.round(RESPONSE_CAP / 1024 / 1024)}MB 上限，已截断`, code: 'RESPONSE_CAP' }
+      if (out.capped && failure === null) {
+        failure = { message: `响应超过 ${Math.round(DEFAULT_SSE_CAP / 1024 / 1024)}MB 上限，已截断`, code: 'RESPONSE_CAP' }
       }
+      if (out.aborted) return { ok: false, usage, error: { message: 'client disconnected', code: 'CLIENT_GONE' } }
+      // 截断说明帧本身必须能写出去：先解除 cap 再收尾
+      if (out.capped) out.allowFinalFrame()
       if (failure !== null) {
         // 失败流：以 OpenAI 惯例的独立 error 帧终止（多数客户端会把它当
         // APIError 抛出），已交付的部分内容仍带 stop 收尾
@@ -215,19 +213,21 @@ export function startGateway({ stores, hub, logger, settings, log }) {
       } else {
         frame({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }], ...(usage ? { usage: openAiUsage(usage) } : {}) })
       }
-      res.write('data: [DONE]\n\n')
-      res.end()
+      out.write('data: [DONE]\n\n')
+      out.end()
       return { ok: failure === null, usage, error: failure ?? undefined }
     } catch (error) {
       // 不伪造成功收尾：错误对象并入最终帧；已交付的部分内容仍以 stop 收尾
+      if (out.aborted) return { ok: false, error }
+      if (out.capped) out.allowFinalFrame()
       frame({
         ...base,
         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
         ...(usage ? { usage: openAiUsage(usage) } : {}),
         error: { message: String(error?.message ?? 'gateway error'), type: 'gateway_error' },
       })
-      res.write('data: [DONE]\n\n')
-      res.end()
+      out.write('data: [DONE]\n\n')
+      out.end()
       return { ok: false, error }
     }
   }
@@ -280,7 +280,8 @@ export function startGateway({ stores, hub, logger, settings, log }) {
       connection: 'keep-alive',
       'x-accel-buffering': 'no',
     })
-    const frame = payload => res.write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`)
+    const out = createSSEWriter({ res, capBytes: DEFAULT_SSE_CAP })
+    const frame = payload => out.writeEvent(payload.type, payload)
     let nextIndex = 0
     let openIndex = null
     let usage = { inputTokens: 0, outputTokens: 0 }
@@ -290,7 +291,7 @@ export function startGateway({ stores, hub, logger, settings, log }) {
     frame({ type: 'message_start', message: { id: `msg_${Date.now().toString(36)}`, type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 0, output_tokens: 0 } } })
     try {
       for await (const chunk of call.stream({ ...options, signal })) {
-        if (signal.aborted) break
+        if (signal.aborted || out.writable !== true) break
         if (chunk.type === 'text-delta') {
           if (openKind !== 'text') {
             if (openKind !== null) frame({ type: 'content_block_stop', index: openIndex })
@@ -328,19 +329,26 @@ export function startGateway({ stores, hub, logger, settings, log }) {
           }
         }
       }
+      if (out.capped && failure === null) {
+        failure = { message: `响应超过 ${Math.round(DEFAULT_SSE_CAP / 1024 / 1024)}MB 上限，已截断`, code: 'RESPONSE_CAP' }
+      }
+      if (out.aborted) return { ok: false, usage, error: { message: 'client disconnected', code: 'CLIENT_GONE' } }
+      if (out.capped) out.allowFinalFrame()
       if (failure !== null) {
         frame({ type: 'error', error: { type: 'api_error', message: String(failure.message ?? 'upstream error') } })
-        res.end()
+        out.end()
         return { ok: false, usage, error: failure }
       }
       if (openKind !== null) frame({ type: 'content_block_stop', index: openIndex })
       frame({ type: 'message_delta', delta: { stop_reason: finish, stop_sequence: null }, usage: claudeUsage(usage) })
       frame({ type: 'message_stop' })
-      res.end()
+      out.end()
       return { ok: true, usage }
     } catch (error) {
+      if (out.aborted) return { ok: false, error }
+      if (out.capped) out.allowFinalFrame()
       frame({ type: 'error', error: { type: 'api_error', message: String(error?.message ?? 'gateway error') } })
-      res.end()
+      out.end()
       return { ok: false, error }
     }
   }
@@ -437,7 +445,8 @@ export function startGateway({ stores, hub, logger, settings, log }) {
     const call = await hub.adapter.prepareCall(hub.route, model)
     res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' })
     const responseId = `resp_${Date.now().toString(36)}`
-    const frame = (event, payload) => res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`)
+    const out = createSSEWriter({ res, capBytes: DEFAULT_SSE_CAP })
+    const frame = (event, payload) => out.writeEvent(event, payload)
     let outputIndex = 0
     const output = []
     let usage = null
@@ -486,7 +495,7 @@ export function startGateway({ stores, hub, logger, settings, log }) {
     }
     try {
       for await (const chunk of call.stream({ ...options, signal })) {
-        if (signal.aborted) break
+        if (signal.aborted || out.writable !== true) break
         if (chunk.type === 'text-delta') {
           openMessage()
           currentText += chunk.text
@@ -516,9 +525,14 @@ export function startGateway({ stores, hub, logger, settings, log }) {
       }
       closeReasoning()
       closeMessage()
+      if (out.capped && failure === null) {
+        failure = { message: `响应超过 ${Math.round(DEFAULT_SSE_CAP / 1024 / 1024)}MB 上限，已截断`, code: 'RESPONSE_CAP' }
+      }
+      if (out.aborted) return { ok: false, usage, error: { message: 'client disconnected', code: 'CLIENT_GONE' } }
+      if (out.capped) out.allowFinalFrame()
       if (failure !== null) {
         frame('response.failed', { type: 'response.failed', response: { id: responseId, object: 'response', status: 'failed', model, output, error: { message: String(failure.message ?? 'upstream error'), type: 'gateway_error' } } })
-        res.end()
+        out.end()
         return { ok: false, usage, error: failure }
       }
       frame('response.completed', {
@@ -529,11 +543,13 @@ export function startGateway({ stores, hub, logger, settings, log }) {
           ...(finishToken === 'max_tokens' ? { incomplete_details: { reason: 'max_output_tokens' } } : {}),
         },
       })
-      res.end()
+      out.end()
       return { ok: true, usage }
     } catch (error) {
+      if (out.aborted) return { ok: false, error }
+      if (out.capped) out.allowFinalFrame()
       frame('response.failed', { type: 'response.failed', response: { id: responseId, object: 'response', status: 'failed', model, output, error: { message: String(error?.message ?? 'gateway error'), type: 'gateway_error' } } })
-      res.end()
+      out.end()
       return { ok: false, error }
     }
   }

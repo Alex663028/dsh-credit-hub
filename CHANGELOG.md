@@ -5,6 +5,62 @@
 
 ---
 
+---
+
+## [0.5.0] — 2026-11-29
+
+外审代码问题的第一批修复。主题：**凭据隔离、诊断不落正文、日志不阻塞事件循环、SSE 语义统一**。
+
+### 安全
+- 🔴 **11128 诊断落盘不再写用户正文**。旧实现首次被渠道校验拦截时会把**完整请求体**
+  （含全部对话、system 提示词、工具参数）写到 `{DSH_HOME}/credit-hub/diag/11128-body-*.json`。
+  现在改为只写**结构指纹**：键名、JS 类型、数组长度、字符串长度，深度封顶 6 层；
+  字符串除白名单枚举（`user` / `assistant` / `tool` / `text` …）外一律只记 `len`；
+  键名命中 `key|token|secret|password|credential|authorization|cookie|session|signature`
+  的只记 `<redacted>`。写入时会顺手删除历史遗留的 `11128-body-*` 文件。
+- 🔴 **管理密钥与普通设置分库**。`adminKey` 从 `settings.json`（0644、且被 `GET /settings`
+  原样回显）迁到 `secrets.json`（0600 原子写 + fsync + Windows ACL 收紧）。
+  - `GET /settings` 与 `POST /settings` 的响应**永不包含 `adminKey`**，只回 `adminKeySet: boolean`。
+  - 校验改为 `crypto.timingSafeEqual` 常量时间比较，长度不等直接拒绝（不再用 `!==`）。
+  - 旧版残留自动迁移：先写 `secrets.json` 再删 `settings.json` 旧键，中途崩溃不丢凭据；
+    旧位置若还有副本，每次写入都会一并清掉。
+  - 传 `adminKey: ""` 即关闭强鉴权，`secrets.json` 里整键删除（不留空串）。
+
+### 性能
+- 🔴 **异步落盘日志**（新增 `src/log-file.js`）。旧版每条日志都走
+  `appendFileSync` + `existsSync` + `statSync`，轮换时还 `renameSync`——网关热路径每请求
+  数条日志，全部同步阻塞事件循环，SSE 首字节会因此抖动。现在：
+  - `push()` 只入内存队列，绝不碰磁盘；`setImmediate` 批量 flush，同一请求的多条日志合一次写。
+  - 队列上限 2000 条：溢出丢**最旧**的行并只告警一次（宁可丢日志也不 OOM）。
+  - 异步 `appendFile` + 串行化写锁；按已写字节数判断轮换，轮换不丢行，`.old` 只保留一份。
+  - 写失败只告警一次并把行放回队列重试；`close()` 保证残留写完。
+
+### 协议一致性
+- 🔴 **统一 SSE 写出器**（新增 `src/sse.js`，三条协议线共用）。旧版只有 OpenAI 线有
+  64MB 响应上限，Anthropic `/v1/messages` 与 Responses `/v1/responses` **完全没有上限**——
+  失控上游可以一路写到 OOM。现在：
+  - 三条线共用 64MB `capBytes`、同一套超限/断开/收尾语义。
+  - 超限即停止消费上游（不再把剩余 token 拉进来），并发一条协议内的截断错误帧
+    （OpenAI: 带 `code: RESPONSE_CAP` 的 error 帧 + `[DONE]`；Anthropic: `error` 事件；
+    Responses: `response.failed`），已交付内容仍正常收尾。
+  - 客户端断开（`close` 且未 `writableEnded`）自动置 `aborted`，后续写入静默丢弃，
+    结果标记 `CLIENT_GONE` 而非伪造成功收尾。
+  - `end()` 幂等：重复调用不会二次 `res.end()`（旧版 catch 分支常重复 end）。
+  - 背压可观测：`res.write() === false` 通过 `backpressure` 暴露。
+  - 截断收尾帧有 64KB 预留额度，不会刚放开 cap 又被挡住。
+
+### 测试
+- 新增 4 组「真实行为」回归：
+  - 诊断落盘写入 canary 正文后断言文件里**不含**任何正文/提示词，且 `head` 截断字段已移除；
+  - 管理密钥：写入后 `settings.json` 不含密钥、`secrets.json` 含密钥且 POSIX 下 0600、
+    GET 不回显、错误/短前缀密钥一律 401、正确密钥放行、清空后整键删除、旧键自动迁移；
+  - 日志：`push` 后文件不存在（证明未同步写盘）、0ms 定时器先于 flush 执行（证明未阻塞）、
+    轮换前后行数守恒、队列上限生效且保留最新行、`close` 写出残留；
+  - SSE：默认上限 64MB、幂等 end、超限拒绝写入、断开后静默、正常收尾后的 close 不算断开、
+    背压可观测、三种帧格式正确。
+
+---
+
 ## [0.4.12] — 2026-11-28
 
 ### 修复

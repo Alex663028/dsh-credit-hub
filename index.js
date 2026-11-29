@@ -22,6 +22,7 @@ import { mountAccountPack } from './src/pack-mount.js'
 import { createPackBridge } from './src/pack-bridge.js'
 import { createWorkbuddyAdapter } from './src/workbuddy-adapter.js'
 import { createRing, now } from './src/util.js'
+import { createLogFile } from './src/log-file.js'
 
 const require = createRequire(import.meta.url)
 // 版本号每次启动时从磁盘重读：`set_bundle` 开关重挂只重配 Loader entry，不清
@@ -101,25 +102,16 @@ export function apply(ctx, config = {}) {
   const patchConfig = config && typeof config === 'object' ? config : {}
   const settings = () => ({ ...SETTINGS_DEFAULTS, ...patchConfig, ...stores.settings.load() })
   const logRing = createRing(400)
-  // 落盘日志：JSONL 追加写（异步、失败静默），供离线排查——超过 1MB 轮换成 .old
+  // 落盘日志：JSONL 追加写。旧版用 appendFileSync + statSync + renameSync 在
+  // 事件循环上做磁盘 IO（网关热路径每请求数条），会拖慢 SSE 首字节；这里换成
+  // 内存缓冲 + 异步批量 flush（队列有上限，溢出丢最旧并只告警一次）。
   const logFile = path.join(stores.dir, 'logs.jsonl')
-  const oldLogFile = `${logFile}.old`
-  let logWriteWarned = false
-  const appendLog = row => {
-    try {
-      if (fs.existsSync(logFile) && fs.statSync(logFile).size > 1024 * 1024) {
-        // 轮换前清掉上一份 .old，避免无限堆积；写失败只告警一次，不刷屏
-        try { fs.rmSync(oldLogFile, { force: true }) } catch {}
-        fs.renameSync(logFile, oldLogFile)
-      }
-      fs.appendFileSync(logFile, JSON.stringify(row) + '\n')
-    } catch (error) {
-      if (!logWriteWarned) {
-        logWriteWarned = true
-        logger.warn?.(`credit-hub: 运行日志写入失败（后续不再重复告警）：${error?.message ?? error}`)
-      }
-    }
-  }
+  const logSink = createLogFile({
+    file: logFile,
+    onError: error => logger.warn?.(`credit-hub: 运行日志写入失败（后续不再重复告警）：${error?.message ?? error}`),
+    onDrop: dropped => logger.warn?.(`credit-hub: 运行日志积压过多，已丢弃最旧的 ${dropped} 条（磁盘写入跟不上）`),
+  })
+  const appendLog = row => { logSink.push(row) }
   const log = row => {
     // 兼容历史调用方误传字符串（旧版会把字符串展开成逐字符畸形日志）
     const input = typeof row === 'string' ? { message: row }
@@ -382,6 +374,8 @@ export function apply(ctx, config = {}) {
     clearTimeout(startTimer)
     for (const handle of bootBroadcasts) clearTimeout(handle)
     flushUsage()
+    // 日志队列末尾落盘（异步；close 内部已吞异常，不阻塞卸载）
+    void logSink.close()
     try { packDispose?.() } catch (error) { warn(`credit-hub: account pack 卸载失败：${error?.message ?? error}`) }
     packDispose = null
     void gateway.stop().catch(error => warn(`credit-hub: 网关关闭失败：${error?.message ?? error}`))

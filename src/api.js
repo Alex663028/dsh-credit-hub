@@ -10,6 +10,7 @@
 import fs from 'node:fs'
 import crypto from 'node:crypto'
 import { loadOrCreateApiKey } from './forward.js'
+import { keyMatches } from './store.js'
 import { packStateView, packStateFiles, ofmPresent } from './pack-mount.js'
 import { now } from './util.js'
 import { UpstreamError } from './http.js'
@@ -32,6 +33,46 @@ function localRequestAllowed(req) {
   if (!localOrigin) return false
   if (site !== '' && site !== 'same-origin' && site !== 'none') return false
   return true
+}
+
+/** 常量时间比较（避免按字节提前返回泄漏密钥前缀）——复用 store 的实现。 */
+const adminMatches = (presented, expected) => keyMatches(String(presented ?? ''), String(expected ?? ''))
+
+/** 读管理密钥：只认 secrets.json；兼容旧版残留的 settings.adminKey（不回写）。 */
+function readAdminKey(stores) {
+  const fromVault = stores.secrets?.load?.()?.adminKey
+  if (typeof fromVault === 'string' && fromVault !== '') return fromVault
+  const legacy = stores.settings.load()?.adminKey
+  return typeof legacy === 'string' ? legacy : ''
+}
+
+/** 写管理密钥：空值即关闭强鉴权（整键删除，不留空串）。 */
+function writeAdminKey(stores, value) {
+  const next = typeof value === 'string' ? value.trim() : ''
+  stores.secrets.update(current => {
+    const copy = { ...current }
+    if (next === '') delete copy.adminKey
+    else copy.adminKey = next
+    return copy
+  })
+  // 旧位置若还有副本，一并清掉（否则 GET /settings 仍会回显）
+  if ('adminKey' in stores.settings.load()) {
+    stores.settings.update(current => {
+      const copy = { ...current }
+      delete copy.adminKey
+      return copy
+    })
+  }
+  return next !== ''
+}
+
+/**
+ * 对外可见的设置视图：**永不包含 adminKey**，只回 `adminKeySet` 布尔。
+ * 任何把 settings 对象直接 send 出去的地方都必须走这里。
+ */
+function settingsView(stores, settings) {
+  const { adminKey: _omit, ...rest } = settings ?? {}
+  return { ...rest, adminKeySet: readAdminKey(stores) !== '' }
 }
 
 async function readJson(req) {
@@ -59,9 +100,11 @@ export function createApiRoutes(deps) {
     }
     // 可选的强鉴权：设置 adminKey 后所有写操作必须带 x-credit-hub-admin。
     // 默认关闭是因为设置页本身不带凭证，贸然开启会让整个管理页失效。
-    const adminKey = String(stores.settings.load().adminKey ?? '')
+    // 凭据存在 secrets.json（0600），绝不进 settings.json——后者会被 GET /settings
+    // 原样回显，同库保存等于把密钥交给任何能读页面的人。
+    const adminKey = readAdminKey(stores)
     if (adminKey && String(req.method ?? 'GET').toUpperCase() !== 'GET'
-      && String(req.headers?.['x-credit-hub-admin'] ?? '') !== adminKey) {
+      && adminMatches(req.headers?.['x-credit-hub-admin'], adminKey) !== true) {
       res.writeHead(401, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       return res.end(JSON.stringify({ error: 'admin key required' }))
     }
@@ -78,14 +121,18 @@ export function createApiRoutes(deps) {
     const saveSettings = patch => {
       const dropped = Object.keys(patch ?? {}).filter(key => !settingsKeys.includes(key))
       if (dropped.length > 0) warn?.(`credit-hub api /settings: 忽略未登记的设置键 ${dropped.join(', ')}`)
+      // adminKey 是凭据不是配置：单独进 secrets.json，不进 settings.json
+      if (patch && patch.adminKey !== undefined) writeAdminKey(stores, patch.adminKey)
       stores.settings.update(current => {
         const next = { ...current }
         for (const key of settingsKeys) {
+          if (key === 'adminKey') continue
           if (patch[key] !== undefined) next[key] = patch[key]
         }
+        delete next.adminKey
         return next
       })
-      return settings()
+      return settingsView(stores, settings())
     }
 
     try {
@@ -145,7 +192,7 @@ export function createApiRoutes(deps) {
             .map(row => ({ model: row.model, failed: row.failed, lastAt: row.lastAt })),
         })
       }
-      if (method === 'GET' && routePath === '/settings') return send(200, { settings: settings() })
+      if (method === 'GET' && routePath === '/settings') return send(200, { settings: settingsView(stores, settings()) })
       if (method === 'POST' && routePath === '/settings') {
         const body = await readJson(req)
         // 用原始值比较：稀疏配置里没写 gatewayPort 时是 undefined，
@@ -158,7 +205,7 @@ export function createApiRoutes(deps) {
           if (settings().gatewayPort !== portBefore) await gateway.stop().catch(() => {})
           await gateway.start().catch(error => warn(`credit-hub: 网关启动失败 ${error?.message ?? error}`))
         } else await gateway.stop().catch(() => {})
-        return send(200, { settings: settings() })
+        return send(200, { settings: settingsView(stores, settings()) })
       }
       if (method === 'GET' && routePath === '/models') {
         return send(200, { models: await hub.catalog() })
