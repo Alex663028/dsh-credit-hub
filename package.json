@@ -18,6 +18,8 @@
     "src",
     "tools/release.mjs",
     "tools/build-client.mjs",
+    "tools/audit-secrets.mjs",
+    "tools/audit-secrets-large.mjs",
     "vendor/channel-pack/pack.js",
     "vendor/channel-pack/qoder-auth-wasm.wasm",
     "vendor/channel-pack/NOTICE.md",

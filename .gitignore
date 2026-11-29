@@ -1,8 +1,19 @@
 # 运行态数据绝不入库（真实凭据只存在于 {DSH_HOME}/credit-hub/）
-# —— 全部锚定仓库根目录，避免误伤 vendor/channel-pack/
+# —— 全部锚定仓库根目录（/ 前缀），避免误伤 vendor/channel-pack/
+#
+# 注意：git 的 .gitignore 不支持行内注释——注释必须独立成行，
+# 否则「/secrets.json # 说明」整串会被当成模式，永远匹配不到文件。
 /accounts.json
 /settings.json
+/secrets.json
 /routes.json
+/usage.json
+/logs.jsonl
+/logs.*.jsonl
+/usage.*.json
+/diag/
+/instance.lock
+/backup/
 /gateway/
 /channel-pack/
 *.log

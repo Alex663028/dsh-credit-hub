@@ -127,9 +127,9 @@ node test/release-check.mjs  # 发布产物完整性
 发布用一条命令（**原子**：任何一步失败整体还原）：
 
 ```powershell
-node tools/release.mjs 0.5.1            # 校验 + 跑全测试 + 提交（不推送）
-node tools/release.mjs 0.5.1 --push     # 上面全部 + push
-node tools/release.mjs 0.5.1 --dry-run  # 只校验，不动文件
+node tools/release.mjs 0.6.2            # 校验 + 跑全测试 + 提交（不推送）
+node tools/release.mjs 0.6.2 --push     # 上面全部 + push
+node tools/release.mjs 0.6.2 --dry-run  # 只校验，不动文件
 ```
 
 它会检查版本号递增、`CHANGELOG.md` 有对应小节、工作区没有未提交的非发布文件、

@@ -7,6 +7,36 @@
 
 ---
 
+## [0.6.2] — 2026-11-29
+
+全仓库审计：**脱敏复查 + 版本一致性**，并修掉审计发现的真问题。
+
+### 脱敏审计
+- 用 `tools/audit-secrets.mjs`（全文件）与 `tools/audit-secrets-large.mjs`
+  （vendor/pack.js 2.6MB + test/run.mjs）扫描 72 个跟踪文件：密钥形态（sk-*、
+  Bearer 长串、私钥块、AK:SK）、邮箱、手机号、Windows 用户路径、凭据字面量赋值、
+  内网 IP、长中文串（对话残留）。**零真实命中**——所有命中均为误报（wasm 绑定
+  标识符、测试桩 `'sk-test-…'`、`apiKey: 'public'` 是文档化的 OpenCode 匿名车道）。
+- 运行时数据未入库（accounts/settings/secrets/usage/logs/diag/instance.lock 均无）。
+
+### 修掉的三个真问题
+- 🔴 **`.gitignore` 的行内注释让条目全部失效**。git 的 `.gitignore` **不支持行内
+  注释**——`/secrets.json          # 管理密钥` 整串被当成模式，永远匹配不到文件。
+  实测（`git check-ignore`）确认：带行内注释时 `secrets.json` 未被忽略，去掉注释才
+  生效。管理密钥若在仓库根被运行就会入库——这是真实泄露路径。改为注释独立成行。
+- 🔴 **`.gitignore` 漏了新产生的运行时文件**：`secrets.json`（管理密钥）、
+  `usage.json`、`logs.jsonl`、`logs.*.jsonl` / `usage.*.json`（多实例分片）、
+  `diag/`、`instance.lock`、`backup/`。全部补上。
+- README 发布示例里的版本号 `0.5.1` 已过时，改成 `0.6.2`。
+
+### 防回归
+- `test/release-check.mjs` 新增两道检查：
+  - `.gitignore` 模式覆盖 11 类运行时/凭据文件（静态解析）；
+  - **git 实测**：`git check-ignore` 验证每个真实文件名确实被忽略——
+    纸上匹配不算数，git 行为才算数（本次真问题就是这么抓到的）。
+
+---
+
 ## [0.6.1] — 2026-11-29
 
 **宿主模型选择器里按渠道可区分**。反馈：积分汇通分组里混着十几个上游渠道
