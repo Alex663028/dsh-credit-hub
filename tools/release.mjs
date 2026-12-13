@@ -206,13 +206,17 @@ step('钉 market-index')
 try {
   const codeCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
   if (!/^[0-9a-f]{40}$/.test(codeCommit)) throw new Error(`HEAD 不是 40-hex commit：${codeCommit}`)
+  // engines 必须取自本次发布的 package.json。复制上一版（旧实现）会让新加的
+  // engines.dsh 永远进不了索引 —— 0.5.x→0.6.3 那条化石值 `^0.2.2-rc.3 || >=0.2.2`
+  // 就是这么一路复制下来的，与实际声明脱节。
+  const publishedDshEngine = JSON.parse(read('package.json')).engines?.dsh
   const nextIndex = JSON.parse(indexBefore)
   const nextPlugin = nextIndex.plugins.find(row => row.name === plugin.name)
   nextPlugin.versions.unshift({
     version: target,
     publishTimestamp: Math.floor(Date.now() / 1000),
     source: { type: 'git', url: 'https://github.com/Alex663028/dsh-credit-hub', commit: codeCommit },
-    engines: plugin.versions[0]?.engines,
+    ...(publishedDshEngine === undefined ? {} : { engines: { dsh: publishedDshEngine } }),
   })
   write('market-index.json', `${JSON.stringify(nextIndex, null, 2)}\n`)
   execFileSync('git', ['add', 'market-index.json'], { cwd: root, stdio: 'ignore' })
