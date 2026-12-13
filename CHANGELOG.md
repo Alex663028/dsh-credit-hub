@@ -7,6 +7,23 @@
 
 ---
 
+## [未发布]
+
+### 修复
+- **适配 DSH 0.3.0-rc.1**：`package.json` 新增 `engines.dsh: ">=0.2.2-rc.5 <0.4.0"`。
+  此前只声明了对 `@deepseek-ai/dsh-credentials` / `@deepseek-ai/dsh-llm` 的
+  peer 范围（`^0.2.0-rc.1` 及更早），DSH 0.3 会把插件判为 `incompatible-version`
+  并**整个 bundle 跳过**，表现为设置里没有「积分汇通」、Host 半身（模型车道、
+  网关、REST 管理面）都不挂载。
+- 两条 peer 范围各自追加 `|| ^0.3.0-rc.1`，与实际解析到的 0.3.0-rc.1 对齐
+  （`engines.dsh` 存在时由它单独裁决，peer 仅作声明准确性）。
+- 不改任何运行时代码：0.3.0 下 `ctx.llm.registerAdapter`、`ctx.commands`、
+  `ctx.credentials`、`ctx.webServer`、`settings.section` /
+  `plugins.bundle.config` 两个 Slot 及其注册选项均未变，
+  `window.__ModuleLoader__` 客户端 bundle 格式仍在用。
+
+---
+
 ## [0.6.2] — 2026-11-29
 
 全仓库审计：**脱敏复查 + 版本一致性**，并修掉审计发现的真问题。
