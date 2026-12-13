@@ -93,6 +93,18 @@
       },
       "versions": [
         {
+          "version": "0.6.3",
+          "publishTimestamp": 1797132154,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/Alex663028/dsh-credit-hub",
+            "commit": "d26e662d4e339c85d4e6394aedcaa5f23a33c06e"
+          },
+          "engines": {
+            "dsh": "^0.2.2-rc.3 || >=0.2.2"
+          }
+        },
+        {
           "version": "0.6.2",
           "publishTimestamp": 1795945221,
           "source": {
