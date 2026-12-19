@@ -121,6 +121,10 @@
     'chan.disable': '停用',
     'chan.remove': '删除',
     'chan.refreshAcct': '刷新',
+    'chan.refreshModels': '刷新模型清单',
+    'chan.refreshModels.busy': '刷新中…',
+    'chan.refreshModels.hint': '重新获取各渠道当下提供的模型清单并覆盖旧清单：新上架的模型立即出现，已下线的立即消失',
+    'chan.refreshModels.done': '模型清单已更新：{before} → {after}（新增 {added}）',
     'chan.login': '登录',
     'chan.empty': '未登录',
     'chan.accounts': '账号',
@@ -271,6 +275,10 @@
     'chan.disable': 'Disable',
     'chan.remove': 'Remove',
     'chan.refreshAcct': 'Refresh',
+    'chan.refreshModels': 'Update models',
+    'chan.refreshModels.busy': 'Updating…',
+    'chan.refreshModels.hint': 'Re-fetch every channel model list and replace the old one: newly shipped models appear, retired ones vanish',
+    'chan.refreshModels.done': 'Model list updated: {before} → {after} (+{added})',
     'chan.login': 'Login',
     'chan.empty': 'Not logged in',
     'chan.accounts': 'accounts',
@@ -1039,11 +1047,35 @@
         } catch (error) { showToast(String(error.message), 'warn') }
       }
 
+      // 一键刷新模型清单：清 WorkBuddy 缓存 + 逐上游重新 discover + 重算目录，
+      // 覆盖旧清单——新上架的模型立即出现，已下线的立即消失。
+      const [refreshing, setRefreshing] = useState(false)
+      const refreshModels = async () => {
+        setRefreshing(true)
+        try {
+          const payload = await api('/refresh-models')
+          const detail = (payload.details?.upstreams ?? [])
+            .map(row => `${row.name}: ${row.error ? `✘ ${row.error}` : `+${row.models}`}`)
+            .join('；')
+          const text = fmt('chan.refreshModels.done', { before: payload.before, after: payload.after, added: payload.added })
+          if ((payload.details?.errors ?? []).length > 0) showToast(`${text} — ${payload.details.errors.join('；')}`, 'warn')
+          else showToast(detail ? `${text}（${detail}）` : text)
+          const mySeq = ++pageSeq.current
+          void api('/models').then(payload => { if (mySeq === pageSeq.current) setHubModels(payload.models ?? []) }).catch(() => {})
+          void api('/summary').then(payload => { if (mySeq === pageSeq.current) setSummary(payload) }).catch(() => {})
+        } catch (error) { showToast(`${t('common.failed')}: ${error.message}`, 'warn') } finally { setRefreshing(false) }
+      }
+
       return h('div', { className: 'ch-stack' },
         dualWarn ? h('div', { className: 'ch-notice ch-notice-warn' }, dualWarn) : null,
         packOffline ? h('div', { className: 'ch-notice ch-notice-warn' },
           `${t('chan.pack.offLine')}（${packStatus.reason}）${packStatus.error ? ` — ${packStatus.error}` : ''} `,
           h(Btn, { small: true, onClick: diag }, t('chan.pack.diag'))) : null,
+        h(Card, { title: t('chan.refreshModels'), accent: '#4b7bff' },
+          h('div', { className: 'ch-row' },
+            h(Btn, { busy: refreshing, onClick: refreshModels, title: t('chan.refreshModels.hint') },
+              refreshing ? t('chan.refreshModels.busy') : t('chan.refreshModels')),
+            h(Muted, null, t('chan.refreshModels.hint')))),
         h('div', { className: 'ch-row' },
           h(CheckinAllButton, { ctx, showToast, onDone: () => { void api('/summary').then(setSummary).catch(() => {}) } }),
           h(Muted, null, t('ci.hint'))),
