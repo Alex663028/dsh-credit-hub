@@ -15,7 +15,7 @@
       const refreshModels = async () => {
         setRefreshing(true)
         try {
-          const payload = await api('/refresh-models')
+          const payload = await api('/refresh-models', {})
           const detail = (payload.details?.upstreams ?? [])
             .map(row => `${row.name}: ${row.error ? `✘ ${row.error}` : `+${row.models}`}`)
             .join('；')
